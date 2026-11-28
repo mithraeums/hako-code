@@ -3,9 +3,11 @@
 All notable changes to hako-code. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project follows semver (`v0.1.x` is pre-1.0; expect breaking changes between minor versions).
 
-## [Unreleased]
+## [v0.4.4] - 2026-11-24
 
 ### added
+- who is talking, on a chat with other hakos: a reply opens with its hako's name, each name in one of the terminal's own six colors (picked by the name, so it reads the same in every pane); another hako's answer wears the reply mark `◆` and a line it was asked the asking mark `›`, both in its color, its lines hanging under the name. alone on a chat, nothing changes
+- studio (embedded in `--serve`): each reply wears its provider's logo, in the theme's color
 - plan usage, as each provider reports it: a Claude or ChatGPT plan's 5 hour and weekly windows, Copilot's premium requests, an API key's rate ceilings, an OpenRouter or DeepSeek balance. read from the headers every reply carries, and from the provider's usage endpoint where one exists (`:usage`, then now and then for a provider whose replies say nothing). `:usage` lists every window with when it resets; the headline is the fullest, so the week leads when it is nearly gone and the 5 hours otherwise
 - `:usage bar` (or `usage_bar=1` in the rc) puts that headline in the bar, `5h 31%`, and in hake's Rei header; off by default in the terminal
 - `--pipe` and `--serve`: `init`, `state` and `/api/state` carry `limits`, and a `limits` event follows each call that moved them; `:usage ask` asks now and answers in one line
@@ -21,6 +23,13 @@ This project follows semver (`v0.1.x` is pre-1.0; expect breaking changes betwee
 - the input row stood empty for a moment after a line was sent (the bar was drawn before the field's prompt); the bar draws the prompt itself
 - `grep` given one file as its path (`adventure/room.c`) searches that file; it said "not a directory", and a small model asked the same way again
 - three `-Wformat-truncation` warnings in a gcc build at `-O0` (iSh, Alpine): a chat id copied after its length was checked, and a notice of who came onto a chat sized for the longest names
+- a turn ended without a word when the model asked for a call it had already made that turn: reading a file again after editing it, or running the tests again after changing them. a call after a write, an edit, a shell command or a subagent is a new one now; a reply that only repeats a call gets the repeat notice and a chance to answer it, and a model that keeps at it is stopped with a line that says so
+- a subagent that stopped on a call that never ran handed back that raw call as its answer, and the asking model told you nothing had changed after it had edited four files; it says the subagent stopped mid-task and may already have changed files
+- over a Claude or ChatGPT sign-in, the start of a tool call (`<t`) reached a linked phone or `--serve` page as a reply row of its own before the call was recognized; the stream holds back what may still become a tag, as the local engine's already did
+- `:remote on` with two hakos on a chat: an `@name` line from the phone left the page saying "thinking" with a stop button until some later turn ended (the line was echoed as a turn and never got its end)
+- `:remote on` with two hakos on a chat: each row the other hako wrote reached the phone twice, as its own row and as this terminal's short note of it ("gpt was asked: ...", "gpt: ...")
+- a chat renamed or recolored on one hako (or from the phone) kept its old name on the other hakos on it, in their bar and on their linked pages
+- ctrl+c (or `:q`) while a local model was still thinking logged "hakm engine unavailable" as an error; it says the turn was interrupted
 
 ## [v0.4.3] - 2026-11-19
 
