@@ -379,7 +379,7 @@ Browse the catalog: [mithraeums/skills](https://github.com/mithraeums/skills).
 - **Knows what is left.** The plan's usage as each provider reports it: a Claude or ChatGPT plan's 5 hour and weekly windows, Copilot's premium requests, an API key's rate ceilings, an OpenRouter or DeepSeek balance. `:usage` lists them, fullest first; `:usage bar` keeps the headline in the bar, and studio shows it as a ring.
 - **A phone can sign in through `:remote`.** A key or sign-in asked from the phone is answered on the phone; the desk's browser and clipboard are left alone.
 - **`:remote on` stays on** until `:remote off` or the terminal closes.
-- **Two hakos on one chat, from a phone.** A turn never ends without a word (a re-read after an edit runs; a model stuck repeating itself is stopped with a line that says so), each line shows once, an `@name` line ends cleanly, and a rename reaches every hako on the chat.
+- **Two hakos on one chat, from a phone.** A turn never ends without a word (a re-read after an edit runs; a model stuck repeating itself is stopped with a line that says so), each line shows once, an `@name` line ends cleanly, a rename reaches every hako on the chat, and each hako's name has its own color, so who said what reads at a glance.
 - `grep` searches a single file given as its path, and the embedded studio has a tab bar on a phone and compact settings.
 
 Every earlier release, and the full detail, is in **[CHANGELOG.md](CHANGELOG.md)**.

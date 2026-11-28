@@ -8655,6 +8655,7 @@ static void hkAgentsMidTurn(aiData *data);
 #endif
 
 static void clPrintRoleLine(unsigned char role, const char *text);
+static int clWhoHead(void);
 static void clOutBegin(void);
 static void clOutEnd(aiData *data);
 
@@ -8722,6 +8723,7 @@ static void clStreamPush(clStreamLine *sl, const char *chunk) {
 	/* Show what just arrived, immediately. */
 	if (sl->len > start) {
 		if (sl->shown == 0) {
+			clWhoHead();                      /* stays above: unecho takes back the partial's rows only */
 			const char *pre = clRailOn() ? HK_RAIL_KEYSTONE : "\xE2\x97\x86  ";
 			printf("%s%s%s", E.color_enabled ? TH_AI : "", pre, E.color_enabled ? ANSI_RESET : "");
 			sl->shown = clCellWidth(pre);
@@ -8754,6 +8756,39 @@ static void clPrintRoleLine(unsigned char role, const char *text) {
 	clOutEnd(&G_AI);
 }
 
+/* Who is talking, on a chat with other hakos: each name in one of the terminal's own
+   six colors, picked by the name, so a hako reads the same in every pane. */
+static const char *clWhoColor(const char *name, size_t n) {
+	static const char *C[] = { "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[34m", "\x1b[35m", "\x1b[36m" };
+	unsigned h = 0;
+	for (size_t i = 0; i < n; i++) h = h * 31 + (unsigned char)name[i];
+	return E.color_enabled ? C[h % 6] : "";
+}
+/* A note of another hako's ("gpt: ...", "gpt was asked: ...", "koi asked gpt: ..."):
+   the length of its name when that name is on the chat now, else 0. */
+static size_t clPeerName(const char *text) {
+	size_t n = 0;
+	while (isalnum((unsigned char)text[n]) || text[n] == '-' || text[n] == '_') n++;
+	if (!n || n > 23 || (text[n] != ':' && strncmp(text + n, " asked ", 7) && strncmp(text + n, " was asked:", 11))) return 0;
+	const char *h = hk_agents_here;
+	while (*h) {
+		if (!strncmp(h, text, n) && h[n] == ' ' && h[n + 1] == '(') return n;
+		h = strstr(h, ", ");
+		if (!h) break;
+		h += 2;
+	}
+	return 0;
+}
+static int cl_note_cont;          /* a line under another hako's note: indented, no dot */
+/* A reply opens with this hako's name over it while others share the chat. */
+static int clWhoHead(void) {
+	if (!hk_agents_here[0] || !hk_agent_name[0] || E.last_role_shown == HK_ROLE_AI || E.pipe_mode) return 0;
+	size_t n = strlen(hk_agent_name);
+	printf("%s\xE2\x97\x86 %s%s%s\n", clWhoColor(hk_agent_name, n), E.color_enabled ? ANSI_BOLD : "", hk_agent_name, E.color_enabled ? ANSI_RESET : "");
+	E.last_role_shown = HK_ROLE_AI;
+	return 1;
+}
+
 static void clPrintRoleLineRaw(unsigned char role, const char *text) {
 	if (E.output_json) return;
 	if (text && text[0] == '\x01') return;   /* transcript marker, not content */
@@ -8762,6 +8797,23 @@ static void clPrintRoleLineRaw(unsigned char role, const char *text) {
 		                    (role == HK_ROLE_AI)   ? "ai"   : "system";
 		clPipeEmitMsg(rname, text);
 		return;
+	}
+	if (role == HK_ROLE_AI && text && *text) clWhoHead();
+	size_t peer = role == HK_ROLE_SYSTEM && text && hk_agents_here[0] ? clPeerName(text) : 0;
+	if (peer) {                                   /* another hako's line: its glyph and name in its color */
+		const char *pc = clWhoColor(text, peer), *rest = text + peer;
+		char pfx[48];
+		snprintf(pfx, sizeof pfx, "%s%s%s", pc, *rest == ':' ? "\xE2\x97\x86  " : "\xE2\x80\xBA  ", E.color_enabled ? ANSI_RESET : "");
+		char *line = malloc(strlen(text) + 128);
+		if (line) {
+			snprintf(line, strlen(text) + 128, "%s%s%.*s%s%s%s", pc, E.color_enabled ? ANSI_BOLD : "", (int)peer, text,
+			         E.color_enabled ? ANSI_RESET : "", E.color_enabled ? TH_SYS : "", rest);
+			clPutWrapped2(E.color_enabled ? TH_SYS : "", pfx, "   ", line);
+			free(line);
+			fflush(stdout);
+			E.last_role_shown = role;
+			return;
+		}
 	}
 	const char *prefix, *color;
 	switch (role) {
@@ -8776,7 +8828,7 @@ static void clPrintRoleLineRaw(unsigned char role, const char *text) {
 		if (text && (!strncmp(text, "Error", 5) || !strncmp(text, "error", 5))) {
 			prefix = "!  "; color = TH_ERR;
 		} else {
-			prefix = "·  "; color = TH_SYS;
+			prefix = cl_note_cont ? "   " : "·  "; color = TH_SYS;
 		}
 		break;
 	}
@@ -8890,6 +8942,7 @@ static void aiAddHistoryRole(aiData *data, const char *text, unsigned char role)
 		clPipeEmitMsg(role == HK_ROLE_USER ? "user" : role == HK_ROLE_AI ? "ai" : "system", text);
 	data->suppress_next_echo = 0;
 	const char *p = text;
+	int peer = role == HK_ROLE_SYSTEM && hk_agents_here[0] && clPeerName(text);
 	while (1) {
 		const char *nl = strchr(p, '\n');
 		int seg = nl ? (int)(nl - p) : (int)strlen(p);
@@ -8898,7 +8951,9 @@ static void aiAddHistoryRole(aiData *data, const char *text, unsigned char role)
 		memcpy(tmp, p, n);
 		tmp[n] = '\0';
 		aiPushHistoryStore(data, tmp, role);
+		cl_note_cont = peer && p != text;         /* another hako's lines hang under its name, no dot each */
 		if (echo) clPrintRoleLine(role, tmp);
+		cl_note_cont = 0;
 		if (!nl) break;
 		p = nl + 1;
 	}

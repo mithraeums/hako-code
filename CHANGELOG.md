@@ -6,6 +6,8 @@ This project follows semver (`v0.1.x` is pre-1.0; expect breaking changes betwee
 ## [v0.4.4] - 2026-11-24
 
 ### added
+- who is talking, on a chat with other hakos: a reply opens with its hako's name, each name in one of the terminal's own six colors (picked by the name, so it reads the same in every pane); another hako's answer wears the reply mark `◆` and a line it was asked the asking mark `›`, both in its color, its lines hanging under the name. alone on a chat, nothing changes
+- studio (embedded in `--serve`): each reply wears its provider's logo, in the theme's color
 - plan usage, as each provider reports it: a Claude or ChatGPT plan's 5 hour and weekly windows, Copilot's premium requests, an API key's rate ceilings, an OpenRouter or DeepSeek balance. read from the headers every reply carries, and from the provider's usage endpoint where one exists (`:usage`, then now and then for a provider whose replies say nothing). `:usage` lists every window with when it resets; the headline is the fullest, so the week leads when it is nearly gone and the 5 hours otherwise
 - `:usage bar` (or `usage_bar=1` in the rc) puts that headline in the bar, `5h 31%`, and in hake's Rei header; off by default in the terminal
 - `--pipe` and `--serve`: `init`, `state` and `/api/state` carry `limits`, and a `limits` event follows each call that moved them; `:usage ask` asks now and answers in one line

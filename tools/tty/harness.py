@@ -1064,6 +1064,15 @@ r1.send("\x15"); r1.pump(0.3)
 r1.send("@sho2 what is here\r"); r1.pump(0.5)
 check(both_wait(r2, "[from sho] what is here", 10), "@sho2 runs as a turn in the other hako, saying who asked", r2)
 check(both_wait(r1, "sho2: Okay, here is the list"), "the asker sees the answer", r1)
+# 11-27: who is talking, at a glance: each hako's name in one of the terminal's six colors, the same in every pane
+def who_color(n):
+    h = 0
+    for c in n.encode(): h = (h * 31 + c) & 0xffffffff
+    return b"\x1b[3%dm" % (1 + h % 6)
+check(any(l.startswith("\u25c6  sho2: Okay") for l in r1.all_lines()) and who_color("sho2") + b"\x1b[1msho2" in r1.raw,
+      "another hako's answer wears the reply mark and its name in its color", r1)
+check(any(l.strip() == "\u25c6 sho2" for l in r2.all_lines()) and who_color("sho2") + b"\xe2\x97\x86 \x1b[1msho2" in r2.raw,
+      "and the one answering opens its reply with its own name, in the same color", r2)
 fl = open(FAKE_LOG).read()
 check(fl.count("what is here") >= 1 and "[user] what is here" not in fl, "only the asked one's model ran it")
 logs = [os.path.join(dp, f) for dp, _, fs in os.walk(os.path.join(HOME, ".hako", "projects")) for f in fs if f.endswith(".jsonl")]
@@ -1077,6 +1086,9 @@ fl = open(FAKE_LOG).read()
 check("Meanwhile on this session" in fl and "sho2: Okay, here is the list" in fl and "plain question" in fl,
       "a line without @ goes to this hako's own model, told what the other said first")
 check(both_wait(r2, "sho was asked: plain question", 10), "the other hako sees it too", r2)
+check(any(l.startswith("\u203a  sho was asked: plain question") for l in r2.all_lines())
+      and both_wait(r2, "\u25c6  sho: Okay, here is the list", 10) and any(l.startswith("   \u00b7 alpha.txt") for l in r2.all_lines()),
+      "a line another hako was asked wears the asking mark, its answer's lines hang under its name", r2)
 rows = "".join(open(p).read() for p in logs)
 check(not any('"role":"system"' in l and ("was asked" in l or "sho2: Okay" in l) for l in rows.splitlines()),
       "what a hako shows of the other's rows is not logged again")
