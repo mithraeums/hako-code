@@ -24470,6 +24470,54 @@ static void hsAttachInfo(int *port, const char **token) { *port = HS.port; *toke
 static void hsAttachSetPort(int port) { if (port > 0 && port < 65536) { HS.port = port; hs_port_named = 1; } }
 
 /* :remote on. The same listener and gates as --serve --token, inside this session. */
+/* What was said before :remote on, put where a page's first look reads it. The ring
+   starts empty at :remote on, so a page showed nothing of a chat already going at the
+   desk (or resumed at start) until something new was said (11-28, the user). The
+   terminal's own transcript, already clean: your lines and the replies, each reply a
+   finished turn; notices, commands and tool rows stay out. */
+static void hsSeedRing(aiData *data) {
+	if (!data || !data->history_count) return;
+	char *txt = NULL; size_t len = 0, cap = 0;
+	int role = -1, said = 0;
+	for (int i = 0; i <= data->history_count; i++) {
+		const char *h = i < data->history_count ? data->history[i] : NULL;
+		int r = h ? data->history_role[i] : -1;
+		int keep = h && h[0] != '\x01' && (r == HK_ROLE_AI || (r == HK_ROLE_USER && h[0] != ':' && h[0] != '/'));
+		if (role >= 0 && (!keep || r != role)) {          /* the run ends: one message for it */
+			const char *q = txt ? txt : "";
+			while (*q == '\n' || *q == ' ') q++;
+			if (*q) {
+				if (role == HK_ROLE_USER && said) hkServePush("{\"type\":\"done\"}");
+				size_t n = strlen(q);
+				if (n > 262144) n = 262144;
+				char *cut = malloc(n + 1);
+				if (cut) { memcpy(cut, q, n); cut[n] = '\0'; }
+				char *esc = cut ? malloc(n * 6 + 16) : NULL;
+				char *line = esc ? malloc(n * 6 + 96) : NULL;
+				if (line) {
+					clPipeEscape(cut, esc, (int)(n * 6 + 16));
+					snprintf(line, n * 6 + 96, "{\"type\":\"message\",\"role\":\"%s\",\"text\":\"%s\"}",
+					         role == HK_ROLE_USER ? "user" : "ai", esc);
+					hkServePush(line);
+					said = 1;
+				}
+				free(cut); free(esc); free(line);
+			}
+			len = 0; if (txt) txt[0] = '\0';
+			role = -1;
+		}
+		if (!keep) continue;
+		if (role < 0) role = r;
+		char *body = r == HK_ROLE_AI ? hkStripToolBlocks(h) : NULL;
+		const char *t = body ? body : h;
+		if (len) hkSbAdd(&txt, &len, &cap, "\n", 1);
+		hkSbAdd(&txt, &len, &cap, t, strlen(t));
+		free(body);
+	}
+	if (said && !data->streaming) hkServePush("{\"type\":\"done\"}");    /* a turn still running ends on its own */
+	free(txt);
+}
+
 static int hsAttachOn(void) {
 	if (hs_attached) return 1;
 	if (!hkRandomToken(HS.token, 24, "abcdefghijklmnopqrstuvwxyz0123456789")) return 0;
@@ -24491,6 +24539,7 @@ static int hsAttachOn(void) {
 	}
 	hsRingReset();
 	hs_attached = 1;
+	hsSeedRing(&G_AI);
 	if (hsStartThreads(srv) != 0) { hs_attached = hs_remote = 0; return 0; }
 	return 1;
 }
