@@ -3,6 +3,14 @@
 All notable changes to hako-code. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project follows semver (`v0.1.x` is pre-1.0; expect breaking changes between minor versions).
 
+## [Unreleased]
+
+### changed
+- studio (embedded in `--serve`): on a phone the header and the bar along the bottom float as pills, the composer is a raised block, and the menu pushes the page aside
+
+### fixed
+- `:remote on`: a page's first look at a chat showed nothing of what was said before remote was turned on (at the desk, or a chat resumed at start) until something new was sent; the chat so far goes to the page now, your lines and the replies, and a turn still running is left to finish
+
 ## [v0.4.4] - 2026-11-24
 
 ### added

@@ -364,6 +364,24 @@ static void pipe_tests(void) {
 		   "another hako's reply goes to a linked page as theirs, whole");
 		ck(HS.ring_next == at + 2 && !strcmp(HS.ring[(at + 1) % HS_RING], "{\"type\":\"message\",\"role\":\"user\",\"by\":\"koi\",\"to\":\"sho2\",\"text\":\"q\"}"),
 		   "and a question there says who it was for");
+		/* 11-28 (the user): what was said before :remote on reaches a page's first look */
+		{
+			char *hl[] = { "fix the frost", "Sure.", "", "Done, beds cover now.", "remote: on", ":remote on", "\001C{}" };
+			unsigned char hr[] = { HK_ROLE_USER, HK_ROLE_AI, HK_ROLE_AI, HK_ROLE_AI, HK_ROLE_SYSTEM, HK_ROLE_USER, HK_ROLE_AI };
+			aiData sd; memset(&sd, 0, sizeof sd);
+			sd.history = hl; sd.history_role = hr; sd.history_count = 7;
+			at = HS.ring_next;
+			hsSeedRing(&sd);
+			ck(HS.ring_next == at + 3
+			   && !strcmp(HS.ring[at % HS_RING], "{\"type\":\"message\",\"role\":\"user\",\"text\":\"fix the frost\"}")
+			   && !strcmp(HS.ring[(at + 1) % HS_RING], "{\"type\":\"message\",\"role\":\"ai\",\"text\":\"Sure.\\n\\nDone, beds cover now.\"}")
+			   && !strcmp(HS.ring[(at + 2) % HS_RING], "{\"type\":\"done\"}"),
+			   "remote on: the chat so far goes to the page's ring, a line and its whole reply, a notice, a command and a tool row left out");
+			sd.streaming = 1; sd.history_count = 2;
+			at = HS.ring_next;
+			hsSeedRing(&sd);
+			ck(HS.ring_next == at + 2, "remote on mid-turn: the turn still running is not closed for it");
+		}
 #endif
 	}
 
