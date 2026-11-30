@@ -3,7 +3,7 @@
 All notable changes to hako-code. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project follows semver (`v0.1.x` is pre-1.0; expect breaking changes between minor versions).
 
-## [Unreleased]
+## [v0.4.5] - 2026-11-30
 
 ### changed
 - studio (embedded in `--serve`): on a phone the header and the bar along the bottom float as pills, the composer is a raised block, and the menu pushes the page aside
