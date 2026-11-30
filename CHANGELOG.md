@@ -7,6 +7,7 @@ This project follows semver (`v0.1.x` is pre-1.0; expect breaking changes betwee
 
 ### changed
 - studio (embedded in `--serve`): on a phone the header and the bar along the bottom float as pills, the composer is a raised block, and the menu pushes the page aside
+- studio (embedded in `--serve`): a chat on a phone reads like a messenger, the device's own sans and your lines as bubbles; the bar and pills step aside for the keyboard on iOS 26, and the composer no longer jumps as it opens
 
 ### fixed
 - `:remote on`: a page's first look at a chat showed nothing of what was said before remote was turned on (at the desk, or a chat resumed at start) until something new was sent; the chat so far goes to the page now, your lines and the replies, and a turn still running is left to finish
