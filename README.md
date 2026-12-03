@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako-code/releases"><img src="https://img.shields.io/badge/version-v0.4.5-ece7da?style=flat-square&labelColor=14130f" alt="v0.4.5"/></a>
+  <a href="https://github.com/mithraeums/hako-code/releases"><img src="https://img.shields.io/badge/version-v0.4.6-ece7da?style=flat-square&labelColor=14130f" alt="v0.4.6"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/C99-single%20file-ece7da?style=flat-square&labelColor=14130f" alt="C99 single file"/>
   <img src="https://img.shields.io/badge/providers-14-ece7da?style=flat-square&labelColor=14130f" alt="14 providers"/>
@@ -374,7 +374,14 @@ Browse the catalog: [mithraeums/skills](https://github.com/mithraeums/skills).
 
 ## Change Log
 
-### Latest: v0.4.5
+### Latest: v0.4.6
+
+- **Windows, for real.** Requests reach the provider on a stock install, trust grants, and the terminal has the bar, menus and color it has everywhere else. Until now it only worked where a developer's shell had filled the gaps.
+- **`:remote on` on Windows.** A phone drives a Windows hako through the relay the way it drives a Mac: turns, approvals, and picking up again after the link drops.
+- **No more "working" forever after a relay hiccup.** When hako's link comes back it tells each phone to connect again, and the page picks up where it left off.
+- **Lighter `--serve`.** The studio page inside hako is gzipped, so hako is about a fifth smaller.
+
+### v0.4.5
 
 - **A phone sees the chat so far.** `:remote on` sends what was said before it was turned on, at the desk or in a chat resumed at start, so a page's first look is the whole chat instead of an empty one.
 - **Studio on a phone reads like a messenger.** The device's own font, your lines as bubbles, pills over the chat and a bar along the bottom that step aside for the keyboard (iOS 26 too), and a composer that stays put as the keyboard opens.

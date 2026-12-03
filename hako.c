@@ -24,7 +24,7 @@
  *   REPL + main
  */
 
-#define HAKO_VERSION "0.4.5"
+#define HAKO_VERSION "0.4.6"
 
 #define HAKO_COPILOT_EDITOR_VER   "vscode/1.95.0"
 #define HAKO_COPILOT_PLUGIN_VER   "copilot-chat/0.22.0"
@@ -81,12 +81,28 @@ static char *strcasestr(const char *h, const char *n) {
 #define getcwd _getcwd
 #define STDIN_FILENO 0
 #define STDOUT_FILENO 1
-#define read(fd, buf, n) _read(fd, buf, n)
+/* stdin goes through the console reader once raw (see clEnableRaw) */
+static int hkWinRead(int fd, void *buf, unsigned n);
+#define read(fd, buf, n) hkWinRead(fd, buf, n)
+#define fsync(fd) _commit(fd)
+/* The CRT's rename() will not replace a file, and every save here is a
+   temp file renamed over the old one. */
+static int hkWinRename(const char *from, const char *to) {
+	if (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING)) return 0;
+	errno = EACCES;
+	return -1;
+}
+#define rename(from, to) hkWinRename(from, to)
 #define write(fd, buf, n) _write(fd, buf, n)
 #define mkdir(p, m) _mkdir(p)
 #define realpath(p, r) _fullpath((r), (p), PATH_MAX)
 #ifndef WEXITSTATUS
 #define WEXITSTATUS(x) (x)
+#endif
+#ifndef WIFEXITED
+#define WIFEXITED(x) 1             /* waitpid() here hands back the exit code itself */
+#define WIFSIGNALED(x) 0
+#define WTERMSIG(x) 0
 #endif
 #ifdef _MSC_VER
 #define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
@@ -150,7 +166,6 @@ static char *strcasestr(const char *h, const char *n) {
 #define HK_BUILD_STAMP (__DATE__ " " __TIME__)
 
 #define ANSI_RESET   "\x1b[0m"
-#define ANSI_CLR_LINE "\r\x1b[K"
 
 /* ---------- the palette is DATA ---------- */
 #define HK_C_NONE     0x1000000u          /* leave whatever the terminal uses */
@@ -2036,7 +2051,7 @@ int crypto_aead_unlock(u8 *plain_text, const u8  mac[16], const u8 key[32],
 #undef FE_CARRY
 /* ==== end monocypher ======================================================== */
 
-#if !defined(_WIN32) || defined(HAKO_RELAY)   /* the desktop link and the studio page */
+#if 1   /* the desktop link and the studio page */
 /* ---- noise: XX and XXpsk3, 25519 / ChaChaPoly / BLAKE2b (noiseprotocol.org rev 34) ----
    The relay link (RELAY.md §5). XXpsk3 for sessions, the psk from the account
    key; plain XX for the six-digit fallback. Checked against the cacophony
@@ -3548,12 +3563,39 @@ static volatile sig_atomic_t cl_turn_done = 0;
    both halves are relative, so both are correct at the new size. */
 static void clWinchHandler(int sig) { (void)sig; cl_winch = 1; }
 static void clTurnDoneHandler(int sig) { (void)sig; cl_turn_done = 1; }
+static void clTailSigHandler(int sig);
+#endif
 static volatile sig_atomic_t cl_tail_sig = 0;   /* SIGUSR2: another hako wrote during this one's turn */
+#if !defined(_WIN32) && !defined(HAKO_WASM)
 static void clTailSigHandler(int sig) { (void)sig; cl_tail_sig = 1; }
 #endif
 
 static pthread_t g_main_thread;
 static int g_main_thread_set = 0;
+#ifdef _WIN32
+static HANDLE hk_wake_ev;          /* ends the console reader's wait (clTtyWait) */
+static int hk_win_vt = 0;          /* the console draws escape sequences: color, the bar, raw keys */
+#endif
+
+#ifndef SIGUSR1
+#define SIGUSR1 10                 /* Windows and the browser have none: hkWakeMain stands in */
+#define SIGUSR2 12
+#endif
+
+/* Wake the keyboard reader. POSIX signals its thread, so its read() returns
+   EINTR; Windows has no signals, so this sets what the handler would and the
+   event ends the reader's wait, which then reports EINTR the same way. */
+static void hkWakeMain(int sig) {
+	if (!g_main_thread_set) return;
+#if defined(_WIN32)
+	if (sig == SIGUSR2) cl_tail_sig = 1; else cl_turn_done = 1;
+	if (hk_wake_ev) SetEvent(hk_wake_ev);
+#elif !defined(HAKO_WASM)
+	pthread_kill(g_main_thread, sig);
+#else
+	(void)sig;
+#endif
+}
 
 static volatile sig_atomic_t hk_need_stdin = 0;    /* the worker wants the keyboard */
 static volatile sig_atomic_t hk_stdin_free = 0;    /* the reader has let go of it */
@@ -3574,9 +3616,7 @@ static void hkClaimStdin(void) {
 	   for its ack cost five seconds before every approval in the Rei pane and the
 	   studio. g_main_thread_set never changes once set, so this cannot race. */
 	if (!g_main_thread_set) { hk_stdin_free = 1; return; }
-#if !defined(_WIN32) && !defined(HAKO_WASM)
-	pthread_kill(g_main_thread, SIGUSR1);
-#endif
+	hkWakeMain(SIGUSR1);
 	for (int i = 0; i < 500 && !hk_stdin_free; i++) cl_sleep_ms(10);
 }
 
@@ -3663,6 +3703,23 @@ static char *hk_slurp(FILE *fp, size_t cap_max) {
 
 /* Headers carry keys and tokens; on curl's argv any local user could read them with ps.
    Each -H '...' goes to a 0600 file passed as -H @file; anything else stays on the line. */
+/* A scratch file: /tmp, or Windows' own temp folder (C:\tmp is not a thing
+   there, and every request needs one). Binary, so a header file keeps its \n. */
+static int hkMkTemp(char *out, size_t cap, const char *stem) {
+#ifdef _WIN32
+	char d[MAX_PATH + 1];
+	DWORD n = GetTempPathA(sizeof d, d);
+	if (n == 0 || n > MAX_PATH) snprintf(d, sizeof d, ".\\");
+	if (!hkFmtFits(out, cap, "%s%sXXXXXX", d, stem)) return -1;
+	int fd = mkstemp(out);
+	if (fd >= 0) _setmode(fd, _O_BINARY);
+	return fd;
+#else
+	if (!hkFmtFits(out, cap, "/tmp/%sXXXXXX", stem)) return -1;
+	return mkstemp(out);
+#endif
+}
+
 static char *hkHeadersToFile(const char *hdrs, char *path, size_t cap) {
 	path[0] = '\0';
 	size_t n = strlen(hdrs);
@@ -3675,10 +3732,7 @@ static char *hkHeadersToFile(const char *hdrs, char *path, size_t cap) {
 		if (!strncmp(p, "-H '", 4)) {
 			const char *v = p + 4, *e = strchr(v, '\'');
 			if (!e) break;
-			if (fd < 0) {
-				snprintf(path, cap, "/tmp/hako_hdr_XXXXXX");
-				if ((fd = mkstemp(path)) < 0) { path[0] = '\0'; free(rest); return NULL; }
-			}
+			if (fd < 0 && (fd = hkMkTemp(path, cap, "hako_hdr_")) < 0) { path[0] = '\0'; free(rest); return NULL; }
 			if (write(fd, v, (size_t)(e - v)) < 0 || write(fd, "\n", 1) < 0) {
 				close(fd); unlink(path); path[0] = '\0'; free(rest); return NULL;
 			}
@@ -3692,28 +3746,75 @@ static char *hkHeadersToFile(const char *hdrs, char *path, size_t cap) {
 	return rest;
 }
 
-static char *hk_http_curl_cmd(const hkHttpReq *req, char *body_tmp, size_t tmp_cap, char *hdr_tmp, char *dump_tmp) {
+#define HK_TMP_NAME 300               /* a temp file's path: Windows' temp folder is long */
+typedef struct { FILE *fp; char tmp[HK_TMP_NAME], htmp[HK_TMP_NAME], dtmp[HK_TMP_NAME]; pid_t pid; } hkHttpNative;
+
+/* The files a request rides on: its body, its headers (out of the command
+   line, where ps would show a key), and where the reply's headers land. */
+static int hk_http_files(const hkHttpReq *req, char *body_tmp, size_t tmp_cap, char *hdr_tmp, char *dump_tmp, char **hdrs) {
 	body_tmp[0] = '\0';
 	hdr_tmp[0] = '\0';
 	if (dump_tmp) dump_tmp[0] = '\0';
+	*hdrs = NULL;
 	if (req->body) {
-		snprintf(body_tmp, tmp_cap, "/tmp/hako_req_XXXXXX");
-		int fd = mkstemp(body_tmp);
-		if (fd < 0) return NULL;
-		if (write(fd, req->body, strlen(req->body)) < 0) { close(fd); unlink(body_tmp); return NULL; }
+		int fd = hkMkTemp(body_tmp, tmp_cap, "hako_req_");
+		if (fd < 0) { body_tmp[0] = '\0'; return -1; }
+		if (write(fd, req->body, strlen(req->body)) < 0) { close(fd); unlink(body_tmp); body_tmp[0] = '\0'; return -1; }
 		close(fd);
 	}
-	char *hdrs = NULL;
 	if (req->headers && *req->headers) {
-		hdrs = hkHeadersToFile(req->headers, hdr_tmp, tmp_cap);
-		if (!hdrs) { if (body_tmp[0]) unlink(body_tmp); return NULL; }
+		*hdrs = hkHeadersToFile(req->headers, hdr_tmp, tmp_cap);
+		if (!*hdrs) { if (body_tmp[0]) unlink(body_tmp); body_tmp[0] = '\0'; return -1; }
 	}
 	/* the reply's headers, for the limits they carry: curl writes them here */
 	if (req->limits && dump_tmp) {
-		snprintf(dump_tmp, tmp_cap, "/tmp/hako_hdr_XXXXXX");
-		int fd = mkstemp(dump_tmp);
+		int fd = hkMkTemp(dump_tmp, tmp_cap, "hako_hdr_");
 		if (fd < 0) dump_tmp[0] = '\0'; else close(fd);
 	}
+	return 0;
+}
+
+#ifdef _WIN32
+static FILE *hkRelayCurl(char *const argv[], int writing, pid_t *pid);
+static pid_t waitpid(pid_t pid, int *status, int options);
+static int kill(pid_t pid, int sig);
+/* Windows: no shell between hako and curl. cmd.exe reads ' as a letter and
+   has no /dev/null, so the shell line below never once ran there; the same
+   request goes out as an argv instead. */
+static FILE *hk_http_curl_spawn(const hkHttpReq *req, char *body_tmp, size_t tmp_cap, char *hdr_tmp, char *dump_tmp, pid_t *pid) {
+	char *hdrs = NULL;
+	if (hk_http_files(req, body_tmp, tmp_cap, hdr_tmp, dump_tmp, &hdrs) != 0) return NULL;
+	free(hdrs);                         /* every header is in the file */
+	char tmo[16], ua[48], hat[HK_TMP_NAME + 1], dat[HK_TMP_NAME + 1];
+	char *v[32]; int n = 0;
+	v[n++] = "curl"; v[n++] = req->stream ? "-sN" : "-s";
+	if (req->follow) v[n++] = "-L";
+	if (req->timeout_s > 0) { snprintf(tmo, sizeof tmo, "%d", req->timeout_s); v[n++] = "--max-time"; v[n++] = tmo; }
+	if (dump_tmp && dump_tmp[0]) { v[n++] = "-D"; v[n++] = dump_tmp; }
+	v[n++] = "-X"; v[n++] = (char *)(req->method ? req->method : "GET");
+	v[n++] = (char *)req->url;
+	snprintf(ua, sizeof ua, "hako-code/%s", HAKO_VERSION); v[n++] = "-A"; v[n++] = ua;
+	int has_accept = req->headers && (strstr(req->headers, "accept:") || strstr(req->headers, "Accept:"));
+	int has_ctype = req->headers && strstr(req->headers, "Content-Type:");
+	if (!has_accept) { v[n++] = "-H"; v[n++] = "Accept: application/json"; }
+	if (hdr_tmp[0]) { snprintf(hat, sizeof hat, "@%s", hdr_tmp); v[n++] = "-H"; v[n++] = hat; }
+	if (req->body) {
+		if (!has_ctype) { v[n++] = "-H"; v[n++] = "Content-Type: application/json"; }
+		snprintf(dat, sizeof dat, "@%s", body_tmp); v[n++] = "--data"; v[n++] = dat;
+	}
+	v[n] = NULL;
+	FILE *fp = hkRelayCurl(v, 0, pid);
+	if (!fp) {
+		if (body_tmp[0]) unlink(body_tmp);
+		if (hdr_tmp[0]) unlink(hdr_tmp);
+		if (dump_tmp && dump_tmp[0]) unlink(dump_tmp);
+	}
+	return fp;
+}
+#else
+static char *hk_http_curl_cmd(const hkHttpReq *req, char *body_tmp, size_t tmp_cap, char *hdr_tmp, char *dump_tmp) {
+	char *hdrs = NULL;
+	if (hk_http_files(req, body_tmp, tmp_cap, hdr_tmp, dump_tmp, &hdrs) != 0) return NULL;
 	size_t cap = strlen(req->url) + (hdrs ? strlen(hdrs) : 0) + 608;
 	char *cmd = malloc(cap);
 	if (!cmd) {
@@ -3756,22 +3857,30 @@ static char *hk_http_curl_cmd(const hkHttpReq *req, char *body_tmp, size_t tmp_c
 	free(hdrs);
 	return cmd;
 }
+#endif
 
 static char *hk_http_fetch(const hkHttpReq *req) {
 	if (!req || !req->url) return NULL;
-	char tmp[64], htmp[64];
+	char tmp[HK_TMP_NAME], htmp[HK_TMP_NAME];
+#ifdef _WIN32
+	pid_t pid = 0;
+	FILE *fp = hk_http_curl_spawn(req, tmp, sizeof(tmp), htmp, NULL, &pid);
+	if (!fp) return NULL;
+	char *out = hk_slurp(fp, 0);
+	fclose(fp);
+	waitpid(pid, NULL, 0);
+#else
 	char *cmd = hk_http_curl_cmd(req, tmp, sizeof(tmp), htmp, NULL);
 	if (!cmd) return NULL;
 	FILE *fp = popen(cmd, "r");
 	free(cmd);
 	char *out = fp ? hk_slurp(fp, 0) : NULL;
 	if (fp) pclose(fp);
+#endif
 	if (tmp[0]) unlink(tmp);
 	if (htmp[0]) unlink(htmp);
 	return out;
 }
-
-typedef struct { FILE *fp; char tmp[64], htmp[64], dtmp[64]; } hkHttpNative;
 
 static void *hk_http_open(const hkHttpReq *req) {
 	if (!req || !req->url) return NULL;
@@ -3780,10 +3889,15 @@ static void *hk_http_open(const hkHttpReq *req) {
 	                     req->body ? strlen(req->body) : (size_t)0);
 	hkHttpNative *h = calloc(1, sizeof(*h));
 	if (!h) return NULL;
+#ifdef _WIN32
+	h->fp = hk_http_curl_spawn(req, h->tmp, sizeof(h->tmp), h->htmp, h->dtmp, &h->pid);
+	if (!h->fp) { free(h); return NULL; }
+#else
 	char *cmd = hk_http_curl_cmd(req, h->tmp, sizeof(h->tmp), h->htmp, h->dtmp);
 	if (!cmd) { free(h); return NULL; }
 	h->fp = popen(cmd, "r");
 	free(cmd);
+#endif
 	/* Not for whatever starts while this is open: a relay curl that kept this end
 	   meant curl never saw us hang up, and pclose waited on it for good. */
 #if defined(F_SETFD) && defined(FD_CLOEXEC)
@@ -3808,7 +3922,12 @@ static char *hk_http_gets(void *handle, char *buf, int cap) {
 static void hk_http_close(void *handle) {
 	hkHttpNative *h = (hkHttpNative *)handle;
 	if (!h) return;
+#ifdef _WIN32
+	/* a turn stopped mid-stream: curl may still be waiting on the network */
+	if (h->fp) { fclose(h->fp); kill(h->pid, SIGTERM); waitpid(h->pid, NULL, 0); }
+#else
 	if (h->fp) pclose(h->fp);
+#endif
 	if (h->tmp[0]) unlink(h->tmp);
 	if (h->htmp[0]) unlink(h->htmp);
 	if (h->dtmp[0]) {
@@ -5069,7 +5188,11 @@ static int hkEncodeCwd(char *out, size_t n) {
 	size_t j = 0;
 	for (size_t i = 0; cwd[i] && j + 1 < n; i++) {
 		char c = cwd[i];
+#ifdef _WIN32
+		out[j++] = (c == '/' || c == '\\' || c == ':') ? '-' : c;   /* C:\x is no folder name */
+#else
 		out[j++] = (c == '/') ? '-' : c;
+#endif
 	}
 	out[j] = '\0';
 	return 1;
@@ -5973,7 +6096,7 @@ static char *hkUserImageMsg(const char *content, int wire) {
 	return out;
 }
 
-#if !defined(_WIN32) && !defined(HAKO_WASM)
+#ifndef HAKO_WASM
 /* ---- relay link (RELAY.md §7): this device on the relay ----
    A key-possession sign-in, then two curl processes, a stream down and a
    chunked upload up. A frame is "<address> <base64>"; what is inside is
@@ -6016,6 +6139,163 @@ static void hkRelayDeviceId(char out[33], const uint8_t pub[32]) {
 	hkHexEnc(out, h, 16);
 }
 
+#ifdef _WIN32
+/* No fork here: a child is a process handle, kept by its id so kill() and
+   waitpid() below act on the process that was started, never on a reused id. */
+#define HK_WPROC_MAX 32
+static struct { DWORD id; HANDLE h; } hk_wproc[HK_WPROC_MAX];
+static pthread_mutex_t hk_wproc_lock = PTHREAD_MUTEX_INITIALIZER;
+#ifndef WNOHANG
+#define WNOHANG 1
+#endif
+
+static HANDLE hkWprocFind(pid_t pid, int drop) {
+	HANDLE h = NULL;
+	pthread_mutex_lock(&hk_wproc_lock);
+	for (int i = 0; i < HK_WPROC_MAX; i++)
+		if (hk_wproc[i].h && hk_wproc[i].id == (DWORD)pid) { h = hk_wproc[i].h; if (drop) hk_wproc[i].h = NULL; break; }
+	pthread_mutex_unlock(&hk_wproc_lock);
+	return h;
+}
+
+/* kill(pid, 0) asks whether it runs (another hako, by the id it wrote down);
+   any other signal ends it. -1 with ESRCH when there is no such process. */
+static int kill(pid_t pid, int sig) {
+	HANDLE h = hkWprocFind(pid, 0), own = NULL;
+	if (!h) h = own = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+	if (!h) { errno = ESRCH; return -1; }
+	DWORD code = 0;
+	int ok = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+	if (ok && sig) ok = TerminateProcess(h, 1) != 0;
+	if (own) CloseHandle(own);
+	if (!ok) { errno = ESRCH; return -1; }
+	return 0;
+}
+
+static pid_t waitpid(pid_t pid, int *status, int options) {
+	HANDLE h = hkWprocFind(pid, 0);
+	if (!h) { errno = ECHILD; return -1; }
+	if (WaitForSingleObject(h, (options & WNOHANG) ? 0 : INFINITE) != WAIT_OBJECT_0) return 0;
+	DWORD code = 0;
+	GetExitCodeProcess(h, &code);
+	if (status) *status = (int)code;
+	if (hkWprocFind(pid, 1)) CloseHandle(h);
+	return pid;
+}
+
+static ssize_t getline(char **line, size_t *cap, FILE *fp) {
+	size_t n = 0;
+	int c;
+	while ((c = fgetc(fp)) != EOF) {
+		if (n + 2 > *cap) {
+			size_t nc = *cap ? *cap * 2 : 256;
+			char *g = realloc(*line, nc);
+			if (!g) return -1;
+			*line = g; *cap = nc;
+		}
+		(*line)[n++] = (char)c;
+		if (c == '\n') break;
+	}
+	if (!n) return -1;
+	(*line)[n] = '\0';
+	return (ssize_t)n;
+}
+
+/* One argument as the C runtime splits a command line: quoted, a quote
+   escaped, and the backslashes before a quote (or the end) doubled. */
+static int hkWinArg(char *out, size_t cap, size_t *k, const char *a) {
+	if (*k + 3 > cap) return -1;
+	if (*k) out[(*k)++] = ' ';
+	out[(*k)++] = '"';
+	for (const char *p = a; ; p++) {
+		size_t bs = 0;
+		while (*p == '\\') { bs++; p++; }
+		size_t need = !*p ? bs * 2 : *p == '"' ? bs * 2 + 2 : bs + 1;
+		if (*k + need + 2 > cap) return -1;
+		if (!*p) { while (bs--) { out[(*k)++] = '\\'; out[(*k)++] = '\\'; } break; }
+		if (*p == '"') { while (bs--) { out[(*k)++] = '\\'; out[(*k)++] = '\\'; } out[(*k)++] = '\\'; out[(*k)++] = '"'; }
+		else { while (bs--) out[(*k)++] = '\\'; out[(*k)++] = *p; }
+	}
+	out[(*k)++] = '"';
+	out[*k] = '\0';
+	return 0;
+}
+
+/* Start argv[0] (a name on PATH or a path) with these three as its stdin,
+   stdout and stderr, no shell between. Only those handles reach the child: with
+   every inheritable handle passed, a download's curl would hold an upload's pipe
+   open and the upload would never end. The process is kept by id for kill() and
+   waitpid() above. */
+static int hkWinStart(char *const argv[], HANDLE in, HANDLE out, HANDLE err, pid_t *pid) {
+	char cmd[8192]; size_t k = 0;
+	for (int i = 0; argv[i]; i++) if (hkWinArg(cmd, sizeof cmd, &k, argv[i])) return -1;
+	HANDLE pass[3]; int np = 0;
+	HANDLE std3[3] = { in, out, err };
+	for (int i = 0; i < 3; i++) {
+		int dup = 0;
+		for (int j = 0; j < np; j++) if (pass[j] == std3[i]) dup = 1;
+		if (!dup) pass[np++] = std3[i];
+	}
+	SIZE_T asz = 0;
+	InitializeProcThreadAttributeList(NULL, 1, 0, &asz);
+	LPPROC_THREAD_ATTRIBUTE_LIST al = malloc(asz);
+	BOOL ok = al && InitializeProcThreadAttributeList(al, 1, 0, &asz)
+	       && UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, pass, (SIZE_T)np * sizeof(HANDLE), NULL, NULL);
+	PROCESS_INFORMATION pi;
+	if (ok) {
+		STARTUPINFOEXA si;
+		memset(&si, 0, sizeof si);
+		si.StartupInfo.cb = sizeof si;
+		si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+		si.StartupInfo.hStdInput = in;
+		si.StartupInfo.hStdOutput = out;
+		si.StartupInfo.hStdError = err;
+		si.lpAttributeList = al;
+		ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+		                    NULL, NULL, &si.StartupInfo, &pi);
+		DeleteProcThreadAttributeList(al);
+	}
+	free(al);
+	if (!ok) return -1;
+	CloseHandle(pi.hThread);
+	pthread_mutex_lock(&hk_wproc_lock);
+	int slot = -1;
+	for (int i = 0; i < HK_WPROC_MAX && slot < 0; i++) if (!hk_wproc[i].h) slot = i;
+	if (slot >= 0) { hk_wproc[slot].id = pi.dwProcessId; hk_wproc[slot].h = pi.hProcess; }
+	pthread_mutex_unlock(&hk_wproc_lock);
+	if (slot < 0) { TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hProcess); return -1; }
+	*pid = (pid_t)pi.dwProcessId;
+	return 0;
+}
+
+/* A pipe whose far end a child inherits; ours (mine) does not. */
+static int hkWinPipe(HANDLE *mine, HANDLE *theirs, int child_reads, DWORD size) {
+	SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+	HANDLE rd, wr;
+	if (!CreatePipe(&rd, &wr, &sa, size)) return -1;
+	*mine = child_reads ? wr : rd;
+	*theirs = child_reads ? rd : wr;
+	SetHandleInformation(*mine, HANDLE_FLAG_INHERIT, 0);
+	return 0;
+}
+
+/* curl with argv (no shell), its stdout (writing=0) or stdin (writing=1) on
+   the returned stream. */
+static FILE *hkRelayCurl(char *const argv[], int writing, pid_t *pid) {
+	HANDLE mine, theirs;
+	if (hkWinPipe(&mine, &theirs, writing, 0)) return NULL;
+	SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+	HANDLE nul = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+	int rc = nul == INVALID_HANDLE_VALUE ? -1
+	       : hkWinStart(argv, writing ? theirs : nul, writing ? nul : theirs, nul, pid);
+	CloseHandle(theirs);
+	if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+	if (rc) { CloseHandle(mine); return NULL; }
+	int fd = _open_osfhandle((intptr_t)mine, writing ? _O_WRONLY | _O_BINARY : _O_RDONLY | _O_BINARY);
+	if (fd < 0) { CloseHandle(mine); return NULL; }
+	return _fdopen(fd, writing ? "wb" : "rb");
+}
+#else
 /* curl with argv (no shell), its stdout (writing=0) or stdin (writing=1) on
    the returned stream. */
 static FILE *hkRelayCurl(char *const argv[], int writing, pid_t *pid) {
@@ -6035,6 +6315,7 @@ static FILE *hkRelayCurl(char *const argv[], int writing, pid_t *pid) {
 	close(writing ? p[0] : p[1]);
 	return fdopen(writing ? p[1] : p[0], writing ? "w" : "r");
 }
+#endif
 
 /* One call's curl, killable from another thread while it runs: :remote off
    waited out a slow relay's --max-time (up to 30 s over a sign-in) at the keyboard.
@@ -6882,7 +7163,7 @@ static void hkUsePastedKey(const char *prov, const char *key) {
 /* While another hako works in this folder, a model picked here is this hako's alone:
    saved, it became the other's on its next start (a local-model pane came back as
    claude). The folder keeps the provider and model it had. */
-#if !defined(_WIN32) && !defined(HAKO_WASM)   /* HK_ATTACH, defined further down */
+#ifndef HAKO_WASM   /* HK_ATTACH, defined further down */
 static int hkAgentsOthersHere(void);
 #else
 static int hkAgentsOthersHere(void) { return 0; }
@@ -8115,17 +8396,54 @@ static void clPipeEscape(const char *src, char *dst, int dsz) {
 
 /* :remote on runs the --serve listener inside a terminal session, so the phone
    sees it and can type into it. Everything the pipe would say goes to its ring. */
-#if !defined(_WIN32) && !defined(HAKO_WASM)
+#ifndef HAKO_WASM
 #define HK_ATTACH 1
 #else
 #define HK_ATTACH 0
 #endif
-static volatile int hs_answer_armed = 0;   /* a terminal approval the phone may also answer */
 static volatile int hs_listen_stop = 0;    /* :remote off: the listener and its streams end */
 static void hkServePush(const char *json);
 
 #if HK_ATTACH
-static int hs_wake[2] = { -1, -1 };        /* a phone answer closes the terminal popup */
+static volatile int hs_answer_armed = 0;   /* a terminal approval the phone may also answer */
+/* A phone answer closes the terminal popup: a pipe here, an event on Windows. */
+#ifdef _WIN32
+static HANDLE hs_wake_ev;
+static int clKqPump(void);
+static int hsWakeOpen(void) {
+	if (!hs_wake_ev) hs_wake_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+	return hs_wake_ev ? 0 : -1;
+}
+static void hsWakeClose(void) { if (hs_wake_ev) { CloseHandle(hs_wake_ev); hs_wake_ev = NULL; } }
+static int hsWakeReady(void) { return hs_wake_ev != NULL; }
+static void hsWakePoke(void) { if (hs_wake_ev) SetEvent(hs_wake_ev); }
+static void hsWakeDrain(void) { if (hs_wake_ev) ResetEvent(hs_wake_ev); }
+
+/* Block for a key or a phone answer; 1 = the phone answered. */
+static int hkWaitKeyOrWake(void) {
+	HANDLE w[2] = { GetStdHandle(STD_INPUT_HANDLE), hs_wake_ev };
+	for (;;) {
+		if (clKqPump()) return 0;
+		DWORD g = WaitForMultipleObjects(2, w, FALSE, INFINITE);
+		if (g == WAIT_OBJECT_0 + 1) { ResetEvent(hs_wake_ev); return 1; }
+		if (g != WAIT_OBJECT_0) return 0;
+	}
+}
+#else
+static int hs_wake[2] = { -1, -1 };
+static int hsWakeOpen(void) {
+	if (pipe(hs_wake) != 0) return -1;
+	fcntl(hs_wake[0], F_SETFL, O_NONBLOCK);
+	fcntl(hs_wake[1], F_SETFL, O_NONBLOCK);
+	return 0;
+}
+static void hsWakeClose(void) {
+	if (hs_wake[0] >= 0) { close(hs_wake[0]); close(hs_wake[1]); }
+	hs_wake[0] = hs_wake[1] = -1;
+}
+static int hsWakeReady(void) { return hs_wake[0] >= 0; }
+static void hsWakePoke(void) { if (write(hs_wake[1], "x", 1) < 0) {} }
+static void hsWakeDrain(void) { char d[16]; while (read(hs_wake[0], d, sizeof(d)) > 0) {} }
 
 /* Block for a key or a phone answer; 1 = the phone answered. */
 static int hkWaitKeyOrWake(void) {
@@ -8139,6 +8457,7 @@ static int hkWaitKeyOrWake(void) {
 	if (read(hs_wake[0], d, sizeof(d)) < 0) {}
 	return 1;
 }
+#endif
 #endif
 
 /* The reply as it streams, for a remote device. Batched so a long answer does
@@ -14597,11 +14916,19 @@ static char *hkFindHakm(void) {
 	if (env && *env) return strdup(env);
 	const char *home = getenv("HOME"); if (!home) home = ".";
 	char p[1024];
+#ifdef _WIN32
+	snprintf(p, sizeof(p), "%s/.hako/bin/hakm.exe", home);
+	if (_access(p, 0) == 0) return strdup(p);
+	char found[MAX_PATH];
+	if (SearchPathA(NULL, "hakm.exe", NULL, sizeof found, found, NULL)) return strdup(found);
+	return NULL;
+#else
 	snprintf(p, sizeof(p), "%s/.hako/bin/hakm", home);
 	struct stat st;
 	if (stat(p, &st) == 0 && (st.st_mode & S_IXUSR)) return strdup(p);
 	if (system("command -v hakm >/dev/null 2>&1") == 0) return strdup("hakm");
 	return NULL;
+#endif
 #endif
 }
 
@@ -14618,7 +14945,12 @@ static size_t hkTagSafe(const char *s, size_t n) {
 	return n;
 }
 
-#if !defined(_WIN32) && !defined(HAKO_WASM)
+/* Set by the last hkHakmRoundtrip: a stop the engine answered (it and its cache live
+   on, so the next turn does not re-read the whole chat), and a reply its loop guard
+   cut to one copy of a repeat that had already streamed. */
+static int g_hakm_kept = 0, g_hakm_looped = 0;
+
+#ifndef HAKO_WASM
 #ifndef HAKO_WASM
 static pid_t g_hakm_pid = -1;
 static FILE *g_hakm_w = NULL;
@@ -14631,7 +14963,14 @@ static int hkHakmErrText(char *out, size_t cap) {
 	if (g_hakm_err < 0 || cap < 2) return 0;
 	size_t n = 0;
 	for (;;) {
+#ifdef _WIN32
+		DWORD avail = 0;            /* a pipe here has no O_NONBLOCK: read only what is there */
+		if (!PeekNamedPipe((HANDLE)_get_osfhandle(g_hakm_err), NULL, 0, NULL, &avail, NULL) || !avail) break;
+		if (avail > cap - 1 - n) avail = (DWORD)(cap - 1 - n);
+		ssize_t r = read(g_hakm_err, out + n, avail);
+#else
 		ssize_t r = read(g_hakm_err, out + n, cap - 1 - n);
+#endif
 		if (r <= 0) break;
 		n += (size_t)r;
 		if (n >= cap - 1) break;
@@ -14660,6 +14999,30 @@ static int hkHakmEnsure(const char *hakm, const char *weights) {
 	} else if (g_hakm_w) {
 		hkHakmKill();
 	}
+#ifdef _WIN32
+	/* no fork, no socketpair: hakm.exe on three pipes, the same frames both ways */
+	{
+		const char *ctx = getenv("HAKO_CTX");
+		if (!ctx || atoi(ctx) <= 0) ctx = (sizeof(void *) == 4) ? "4096" : "8192";
+		char *argv[] = { (char *)hakm, (char *)weights, "--serve", "--ctx", (char *)ctx, NULL };
+		HANDLE iw, ir, or_, ow, er, ew;
+		if (hkWinPipe(&iw, &ir, 1, 1 << 16)) return -1;
+		if (hkWinPipe(&or_, &ow, 0, 1 << 16)) { CloseHandle(iw); CloseHandle(ir); return -1; }
+		if (hkWinPipe(&er, &ew, 0, 1 << 16)) { CloseHandle(iw); CloseHandle(ir); CloseHandle(or_); CloseHandle(ow); return -1; }
+		pid_t pid = 0;
+		int rc = hkWinStart(argv, ir, ow, ew, &pid);
+		CloseHandle(ir); CloseHandle(ow); CloseHandle(ew);
+		if (rc) { CloseHandle(iw); CloseHandle(or_); CloseHandle(er); return -1; }
+		g_hakm_pid = pid;
+		g_hakm_err = _open_osfhandle((intptr_t)er, _O_RDONLY | _O_BINARY);
+		int wfd = _open_osfhandle((intptr_t)iw, _O_WRONLY | _O_BINARY), rfd = _open_osfhandle((intptr_t)or_, _O_RDONLY | _O_BINARY);
+		g_hakm_w = wfd >= 0 ? _fdopen(wfd, "wb") : NULL;
+		g_hakm_r = rfd >= 0 ? _fdopen(rfd, "rb") : NULL;
+		if (!g_hakm_w || !g_hakm_r) { hkHakmKill(); return -1; }
+		g_hakm_weights = strdup(weights);
+		return 0;
+	}
+#else
 	int sv[2], ep[2];
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
 	if (pipe(ep) != 0) { close(sv[0]); close(sv[1]); return -1; }
@@ -14671,6 +15034,13 @@ static int hkHakmEnsure(const char *hakm, const char *weights) {
 		close(sv[0]); close(sv[1]);
 		dup2(ep[1], STDERR_FILENO);
 		close(ep[0]); close(ep[1]);
+		/* The worker thread that forks us blocks SIGUSR1/2 (hkBlockWinch) and exec
+		   keeps a blocked mask: the engine's stop is SIGUSR1, which then never came */
+		{ sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL); }
+		/* Out of the terminal's process group: the raw mode keeps ISIG, so a ^C at
+		   the desk also sent SIGINT to every process in it and killed the engine
+		   whatever hako asked for. Its stop is hako's to send */
+		setpgid(0, 0);
 		const char *ctx = getenv("HAKO_CTX");
 		if (!ctx || atoi(ctx) <= 0) ctx = (sizeof(void *) == 4) ? "4096" : "8192";
 		execlp(hakm, hakm, weights, "--serve", "--ctx", ctx, (char *)NULL);
@@ -14684,8 +15054,10 @@ static int hkHakmEnsure(const char *hakm, const char *weights) {
 	g_hakm_w = fdopen(sv[0], "w");
 	g_hakm_r = fdopen(dup(sv[0]), "r");
 	if (!g_hakm_w || !g_hakm_r) { hkHakmKill(); return -1; }
+	setvbuf(g_hakm_r, NULL, _IONBF, 0);   /* nothing hides in a FILE buffer from poll() */
 	g_hakm_weights = strdup(weights);
 	return 0;
+#endif
 }
 
 static char *hkHakmRoundtrip(const char *frame, size_t flen, char **eng) {
@@ -14696,13 +15068,45 @@ static char *hkHakmRoundtrip(const char *frame, size_t flen, char **eng) {
 	long len;
 	clStreamLine sline = { {0}, 0, 0, 0, 0 };
 	int streamed = 0, quiet = 0;
+	size_t t_bytes = 0;                    /* everything the T frames carried */
+	g_hakm_kept = g_hakm_looped = 0;
+#ifndef _WIN32
+	int stopping = 0;
+	long stop_at = 0, kick_at = 0;
+#endif
 	char seen[256]; size_t seen_n = 0; seen[0] = 0;
 	char hold[1024]; size_t hold_n = 0;   /* text kept back while it may be a tag's start */
 #define HK_HOLD_OUT(txt) do { if (E.pipe_mode) hkDeltaPush(txt); \
 		else { if (!streamed) { streamed = 1; clStopAnim(&G_AI); } clStreamPush(&sline, txt); } } while (0)
 	/* "T" frames are tokens as they are sampled; "R"/"E" ends the reply. */
 	for (;;) {
+#ifdef _WIN32
 		if (E.interrupt) { if (streamed) clStreamEnd(&sline); return NULL; }
+#else
+		/* A stop is SIGUSR1 (hkAbortTurn). Engine v0.0.11+ answers it with R inside a
+		   prefill chunk or a token and keeps its cache; an older one dies of it (EOF).
+		   Read on to either, quietly, sending it again every 200 ms (a stop that lands
+		   before the frame's header is cleared by it; ^C as SIGINT never sent one).
+		   The engine looks between 16-token prefill chunks, and on a Pi or iSh one
+		   chunk can take seconds: only 10 s with no frame at all (or 30 s in all)
+		   counts as gone, and the caller kills it. */
+		long frame_at = hk_time_ms();      /* the last frame came just now */
+		for (;;) {
+			if (E.interrupt && !stopping) {
+				stopping = 1; quiet = 1; hold_n = 0;
+				if (streamed) { clStreamEnd(&sline); streamed = 0; }
+				stop_at = hk_time_ms(); kick_at = stop_at - 200;
+			}
+			if (stopping) {
+				long now = hk_time_ms(), heard = frame_at > stop_at ? frame_at : stop_at;
+				if (now - heard > 10000 || now - stop_at > 30000) return NULL;
+				if (now - kick_at >= 200) { if (g_hakm_pid > 0) kill(g_hakm_pid, SIGUSR1); kick_at = now; }
+			}
+			struct pollfd pf = { fileno(g_hakm_r), POLLIN, 0 };
+			int pr = poll(&pf, 1, 200);
+			if (pr > 0 || (pr < 0 && errno != EINTR)) break;
+		}
+#endif
 		if (!fgets(hdr, sizeof(hdr), g_hakm_r)) { if (streamed) clStreamEnd(&sline); return NULL; }
 		kind = hdr[0];
 		len = atol(hdr + 1);
@@ -14712,6 +15116,7 @@ static char *hkHakmRoundtrip(const char *frame, size_t flen, char **eng) {
 		size_t want = (size_t)len < sizeof(tok) - 1 ? (size_t)len : sizeof(tok) - 1;
 		if (fread(tok, 1, want, g_hakm_r) != want) { if (streamed) clStreamEnd(&sline); return NULL; }
 		tok[want] = '\0';
+		t_bytes += want;
 		if (!quiet) {
 			size_t tl = strlen(tok);
 			if (seen_n + tl < sizeof(seen) - 1) { memcpy(seen + seen_n, tok, tl); seen_n += tl; seen[seen_n] = 0; }
@@ -14732,6 +15137,19 @@ static char *hkHakmRoundtrip(const char *frame, size_t flen, char **eng) {
 		HK_HOLD_OUT(hold);
 		hold[safe] = keep; memmove(hold, hold + safe, hold_n - safe + 1); hold_n -= safe;
 	}
+#ifndef _WIN32
+	if (stopping) {                    /* the answer to our stop: read it off the wire, keep the engine */
+		if (kind != 'R' && kind != 'E') return NULL;
+		char sink[4096];
+		for (long left = len; left > 0; ) {
+			size_t n = (size_t)(left < (long)sizeof sink ? left : (long)sizeof sink);
+			if (fread(sink, 1, n, g_hakm_r) != n) return NULL;
+			left -= (long)n;
+		}
+		g_hakm_kept = 1;
+		return NULL;
+	}
+#endif
 	if (!quiet && hold_n) { hold[hold_n] = 0; HK_HOLD_OUT(hold); }   /* a "<" that never became a tag */
 #undef HK_HOLD_OUT
 	if (streamed && quiet) { clStreamUnecho(&sline); sline.len = 0; }
@@ -14754,6 +15172,9 @@ static char *hkHakmRoundtrip(const char *frame, size_t flen, char **eng) {
 	size_t got = len ? fread(out, 1, (size_t)len, g_hakm_r) : 0;
 	out[got] = '\0';
 	if (got != (size_t)len) { free(out); return NULL; }
+	/* The engine's loop guard cuts R to one copy of a repeat; the T frames already
+	   showed every copy. R is what the chat keeps; say why it is shorter. */
+	if (kind == 'R' && streamed && !quiet && t_bytes > got + 64) g_hakm_looped = 1;
 	if (kind == 'E') {
 		if (eng) {
 			size_t n = got + 32;
@@ -14780,8 +15201,12 @@ static char *hkHakmRoundtrip(const char *frame, size_t flen, char **eng) {
 static void hkAbortTurn(void) {
 	E.interrupt = 1;
 	hkVoiceStop();
-#if !defined(_WIN32) && !defined(HAKO_WASM)
+#ifndef HAKO_WASM
+#ifdef _WIN32
 	if (g_hakm_pid > 0) kill(g_hakm_pid, SIGTERM);
+#else
+	if (g_hakm_pid > 0) kill(g_hakm_pid, SIGUSR1);   /* see hkHakmRoundtrip */
+#endif
 #endif
 }
 
@@ -14891,7 +15316,7 @@ static char *hkStripToolBlocks(const char *src) {
 	return out;
 }
 
-#ifndef _WIN32
+#if 1
 static int hkMithraeumTrimOldest(aiData *data) {
 	pthread_mutex_lock(&data->lock);
 	int n = data->message_count;
@@ -14910,7 +15335,7 @@ static int hkMithraeumTrimOldest(aiData *data) {
 }
 #endif
 
-#if !defined(_WIN32) && !defined(HAKO_WASM)
+#ifndef HAKO_WASM
 static pthread_t g_prewarm_th;
 static int g_prewarm_on = 0;
 
@@ -15032,9 +15457,15 @@ static char *hkMithraeumChat(aiData *data, char **err) {
 	char *hakm = hkFindHakm();
 	if (!hakm) {
 		if (err) *err = strdup(
-			"Error: `hakm` engine binary not found.\n"
-			"  build it: cd hako && make && cp hakm ~/.hako/bin/   (or from hako-code: make hakm)\n"
+#ifdef _WIN32
+			"Error: the hako engine (hakm.exe) is not installed.\n"
+			"  install it, in PowerShell: irm https://raw.githubusercontent.com/mithraeums/hako/main/install.ps1 | iex\n"
+			"  or :login for a cloud model.");
+#else
+			"Error: the hako engine (hakm) is not installed.\n"
+			"  install it: curl -fsSL https://mithraeums.github.io/hakm.sh | sh\n"
 			"  or set HAKO_HAKM=/path/to/hakm.");
+#endif
 		free(path);
 		return NULL;
 	}
@@ -15045,7 +15476,7 @@ static char *hkMithraeumChat(aiData *data, char **err) {
 	hk_local_stream = ((!E.pipe_mode && !E.output_json && !hk_bench_mode
 	                   && E.color_enabled && isatty(STDOUT_FILENO)) || E.serve_mode) ? 1 : 0;
 
-#ifndef _WIN32
+	{
 	size_t fl = 0;
 	char *fb = hkMithraeumFrame(data, sys, ntok, &fl);
 	if (!fb) {
@@ -15063,6 +15494,7 @@ static char *hkMithraeumChat(aiData *data, char **err) {
 #endif
 		char *eng = NULL;
 		out = hkHakmRoundtrip(fb, fl, &eng);
+		if (g_hakm_kept) break;            /* stopped on purpose; the engine lives on */
 		if (eng) {
 			if (!trimmed && strstr(eng, "context window")) {
 				free(eng);
@@ -15127,17 +15559,18 @@ static char *hkMithraeumChat(aiData *data, char **err) {
 				}
 			}
 			hkHakmKill();
+			if (E.interrupt) break;        /* a stop is no reason to start another engine */
 		}
 	}
 	free(fb); free(hakm); free(path);
 	if (!out) {
 		if (err) {
 			char m[1024];
-			if (E.interrupt) {
+			if (E.interrupt || g_hakm_kept) {
 				/* We killed it: :q or ^C SIGTERMs the engine on purpose. That is
 				   not an error and must not read like one, said something or not
 				   (11-25: one stopped while thinking logged "engine unavailable") */
-				snprintf(m, sizeof(m), "(interrupted — engine stopped)");
+				snprintf(m, sizeof(m), g_hakm_kept ? "(interrupted)" : "(interrupted — engine stopped)");
 			} else if (engine_said[0]) {
 				const char *said = engine_said;
 				size_t sl = strlen(said);
@@ -15150,7 +15583,11 @@ static char *hkMithraeumChat(aiData *data, char **err) {
 				snprintf(m, sizeof(m),
 					"Error: hakm engine unavailable (spawn or transport failed), and it said "
 					"nothing.\n  check it runs: hakm --version\n"
-					"  rebuild: cd hako && make && cp hakm ~/.hako/bin/");
+#ifdef _WIN32
+					"  reinstall, in PowerShell: irm https://raw.githubusercontent.com/mithraeums/hako/main/install.ps1 | iex");
+#else
+					"  reinstall: curl -fsSL https://mithraeums.github.io/hakm.sh | sh");
+#endif
 			*err = strdup(m);
 		}
 		return NULL;
@@ -15158,61 +15595,7 @@ static char *hkMithraeumChat(aiData *data, char **err) {
 	size_t total = strlen(out);
 	while (total && (out[total-1] == '\n' || out[total-1] == '\r')) out[--total] = '\0';
 	return out;
-
-#else
-	size_t wfl = 0;
-	char *wfb = hkMithraeumFrame(data, sys, ntok, &wfl);
-	if (!wfb) {
-		free(hakm); free(path);
-		if (err) *err = strdup("Error: nothing to send");
-		return NULL;
 	}
-	char frame[256];
-	snprintf(frame, sizeof(frame), "/tmp/hako-frame-%d.txt", (int)getpid());
-	FILE *ff = fopen(frame, "wb");
-	if (!ff) { free(wfb); if (err) *err = strdup("Error: cannot write temp frame"); free(hakm); free(path); return NULL; }
-	fwrite(wfb, 1, wfl, ff);
-	fclose(ff);
-	free(wfb);
-
-	char cmd[2048];
-	snprintf(cmd, sizeof(cmd),
-		"'%s' '%s' --chat-stdin -n %d < '%s' 2>/dev/null",
-		hakm, path, ntok, frame);
-	free(hakm); free(path);
-
-	FILE *fp = popen(cmd, "r");
-	if (!fp) { unlink(frame); if (err) *err = strdup("Error: could not launch hakm"); return NULL; }
-
-	char *out = NULL;
-	size_t total = 0;
-	char rbuf[4096];
-	size_t r;
-	while ((r = fread(rbuf, 1, sizeof(rbuf), fp)) > 0) {
-		if (total + r > 1u << 20) r = (1u << 20) - total;
-		if (r == 0) break;
-		char *t = realloc(out, total + r + 1);
-		if (!t) break;
-		out = t;
-		memcpy(out + total, rbuf, r);
-		total += r;
-		out[total] = '\0';
-	}
-	int rc = pclose(fp);
-	unlink(frame);
-
-	if (!out) {
-		if (rc != 0 && err) {
-			char *e = malloc(96);
-			if (e) snprintf(e, 96, "Error: hakm exited %d (no output)", WEXITSTATUS(rc));
-			*err = e;
-			return NULL;
-		}
-		return strdup("");
-	}
-	while (total && (out[total-1] == '\n' || out[total-1] == '\r')) out[--total] = '\0';
-	return out;
-#endif
 #endif
 }
 
@@ -15544,7 +15927,7 @@ static void *aiWorkerTurn(void *arg) {
 	hk_turn_spoke = 0;
 	aiData *data = (aiData *)arg;
 
-#if !defined(_WIN32) && !defined(HAKO_WASM)
+#ifndef HAKO_WASM
 	if (g_prewarm_on) {
 		data->anim_verb = "warming the model";
 		clStartAnim(data);
@@ -15680,6 +16063,7 @@ static void *aiWorkerTurn(void *arg) {
 				if (data->suppress_next_echo || !disp || !*disp) hkPhoneFinal(content);
 				if (disp && *disp) aiAddHistoryRole(data, disp, HK_ROLE_AI);
 				free(disp);
+				if (g_hakm_looped) aiAddHistory(data, "(the model repeated itself; the chat keeps one copy)");
 				hkLogMessage("assistant", content);
 				free(data->current_response);
 				data->current_response = strdup(content);
@@ -16255,11 +16639,9 @@ static void *aiWorkerTurn(void *arg) {
 	   terminal (clTurn) and the pipe (clPipeMode) take it after joining this one */
 	if (E.serve_mode) hkSteerRequeue(); else hkSteerClose();
 	clSayWorkedFor(data, data->last_turn_ms);
-#if !defined(_WIN32) && !defined(HAKO_WASM)
 	/* Wake whoever is composing the next prompt: their read() is blocking and
 	   has no other way to learn the turn is over. */
-	if (g_main_thread_set) pthread_kill(g_main_thread, SIGUSR1);
-#endif
+	hkWakeMain(SIGUSR1);
 
 	if (E.pipe_mode || hs_attached) {
 		if (!hk_turn_spoke && data->current_response && *data->current_response) {
@@ -16285,9 +16667,7 @@ static void *aiWorkerThread(void *arg) {
 		pthread_mutex_lock(&data->lock);
 		data->streaming = 0;
 		pthread_mutex_unlock(&data->lock);
-#if !defined(_WIN32) && !defined(HAKO_WASM)
-		if (g_main_thread_set) pthread_kill(g_main_thread, SIGUSR1);
-#endif
+		hkWakeMain(SIGUSR1);
 		if (E.pipe_mode || hs_attached) clPipeEmitDone(data);
 	}
 	return NULL;
@@ -17283,7 +17663,7 @@ static int hkHandleSlashCmd(aiData *data, const char *prompt) {
 				hkApplyProviderAlias(arg);
 				clCredsRestoreFor(hkProviderLabel());
 				if (prev != E.ai_provider_type) {
-#if !defined(_WIN32) && !defined(HAKO_WASM)
+#ifndef HAKO_WASM
 					if (prev == AI_PROVIDER_MITHRAEUM) { hkPrewarmJoin(); hkHakmKill(); }
 #endif
 					pthread_mutex_lock(&data->lock);
@@ -18531,11 +18911,14 @@ static void clInitConfig(void) {
 	E.ai_auto_approve = 0;
 	E.anim_force_style = -1;
 	E.update_check = 1;
-#ifndef _WIN32
+#ifdef _WIN32
+	/* off while the console printed escape codes as text; on wherever it draws them */
+	E.color_enabled = hk_win_vt && isatty(STDOUT_FILENO) ? 1 : 0;
+#else
 	E.color_enabled = isatty(STDOUT_FILENO) ? 1 : 0;
+#endif
 	E.show_splash = 0;   /* off by default (2026-09-11); show_splash=1 in ~/.hakorc brings it back */
 	E.mouse_enabled = 0;
-#endif
 }
 
 static void clInitAI(aiData *data) {
@@ -18575,6 +18958,16 @@ static void clSigint(int sig) {
 }
 #endif
 
+#if !defined(_WIN32) && !defined(HAKO_WASM)
+/* The engine has its own process group (see hkHakmEnsure), so a closed terminal's
+   SIGHUP no longer reaches it: hako stops it on the way out, then dies as it would have */
+static void hkHangup(int sig) {
+	if (g_hakm_pid > 0) kill(g_hakm_pid, SIGTERM);
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+#endif
+
 
 
 #if !defined(_WIN32) && !defined(HAKO_WASM)
@@ -18602,6 +18995,133 @@ static void clDisableRaw(void) {
 		tcsetattr(STDIN_FILENO, TCSANOW, &cl_orig_termios);
 		cl_raw_active = 0;
 	}
+}
+#elif defined(_WIN32)
+/* The Windows console, raw. VT input hands over the bytes a POSIX tty would
+   (arrows as ESC [ A, bracketed paste), so one line editor serves both. Keys
+   are taken as input records and turned into UTF-8 here: a 1-byte ReadFile on
+   a UTF-8 console drops anything past ASCII. */
+static DWORD cl_orig_in_mode;
+static unsigned char cl_kq[64];
+static int cl_kq_n = 0, cl_kq_i = 0;
+static WCHAR cl_kq_hi = 0;          /* the first half of a surrogate pair */
+static int cl_win_cols = 0, cl_win_rows = 0;
+
+static void clKqPut(unsigned cp) {
+	if (cl_kq_i == cl_kq_n) cl_kq_i = cl_kq_n = 0;
+	if (cl_kq_n > (int)sizeof cl_kq - 4) return;
+	if (cp < 0x80) cl_kq[cl_kq_n++] = (unsigned char)cp;
+	else if (cp < 0x800) { cl_kq[cl_kq_n++] = (unsigned char)(0xC0 | cp >> 6); cl_kq[cl_kq_n++] = (unsigned char)(0x80 | (cp & 0x3F)); }
+	else if (cp < 0x10000) { cl_kq[cl_kq_n++] = (unsigned char)(0xE0 | cp >> 12); cl_kq[cl_kq_n++] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F)); cl_kq[cl_kq_n++] = (unsigned char)(0x80 | (cp & 0x3F)); }
+	else { cl_kq[cl_kq_n++] = (unsigned char)(0xF0 | cp >> 18); cl_kq[cl_kq_n++] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F)); cl_kq[cl_kq_n++] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F)); cl_kq[cl_kq_n++] = (unsigned char)(0x80 | (cp & 0x3F)); }
+}
+
+/* Take whatever records are waiting; keep the characters. 1 when a byte is queued. */
+static int clKqPump(void) {
+	HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+	DWORD avail = 0;
+	while (cl_kq_i == cl_kq_n && GetNumberOfConsoleInputEvents(in, &avail) && avail) {
+		INPUT_RECORD ir[16]; DWORD got = 0;
+		if (!ReadConsoleInputW(in, ir, avail < 16 ? avail : 16, &got) || !got) break;
+		for (DWORD i = 0; i < got; i++) {
+			if (ir[i].EventType != KEY_EVENT || !ir[i].Event.KeyEvent.bKeyDown) continue;
+			WCHAR w = ir[i].Event.KeyEvent.uChar.UnicodeChar;
+			if (!w) continue;
+			if (w >= 0xD800 && w < 0xDC00) { cl_kq_hi = w; continue; }
+			unsigned cp = w;
+			if (w >= 0xDC00 && w < 0xE000) { if (!cl_kq_hi) continue; cp = 0x10000 + (((unsigned)cl_kq_hi - 0xD800) << 10) + (w - 0xDC00); cl_kq_hi = 0; }
+			for (WORD r = ir[i].Event.KeyEvent.wRepeatCount ? ir[i].Event.KeyEvent.wRepeatCount : 1; r; r--) clKqPut(cp);
+		}
+	}
+	return cl_kq_i < cl_kq_n;
+}
+
+static int clWinSize(int *cols, int *rows) {
+	CONSOLE_SCREEN_BUFFER_INFO bi;
+	if (!GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &bi)) return 0;
+	*cols = bi.srWindow.Right - bi.srWindow.Left + 1;
+	*rows = bi.srWindow.Bottom - bi.srWindow.Top + 1;
+	return *cols > 0 && *rows > 0;
+}
+
+/* Wait up to ms (-1: no limit) for a key. 1 = a byte is ready, 0 = time ran
+   out, -1 with errno EINTR = woken (hkWakeMain) or the window changed size
+   (cl_winch set): what a signal does to a POSIX read. */
+static int clTtyWait(int ms) {
+	HANDLE w[2] = { GetStdHandle(STD_INPUT_HANDLE), hk_wake_ev };
+	ULONGLONG end = ms < 0 ? 0 : GetTickCount64() + (ULONGLONG)ms;
+	for (;;) {
+		if (cl_kq_i < cl_kq_n) return 1;
+		int c, r;
+		if (clWinSize(&c, &r)) {
+			if (cl_win_cols && (c != cl_win_cols || r != cl_win_rows)) { cl_win_cols = c; cl_win_rows = r; cl_winch = 1; errno = EINTR; return -1; }
+			cl_win_cols = c; cl_win_rows = r;
+		}
+		DWORD step = 100;
+		if (ms >= 0) {
+			ULONGLONG now = GetTickCount64();
+			if (now >= end) return 0;
+			if (end - now < step) step = (DWORD)(end - now);
+		}
+		DWORD got = WaitForMultipleObjects(hk_wake_ev ? 2 : 1, w, FALSE, step);
+		if (got == WAIT_OBJECT_0 + 1) { errno = EINTR; return -1; }
+		if (got == WAIT_OBJECT_0 && clKqPump()) return 1;
+	}
+}
+
+static int hkWinRead(int fd, void *buf, unsigned n) {
+	if (fd != 0 || !cl_raw_active) return _read(fd, buf, n);
+	if (!n) return 0;
+	while (cl_kq_i == cl_kq_n) {
+		if (WaitForSingleObject(GetStdHandle(STD_INPUT_HANDLE), INFINITE) != WAIT_OBJECT_0) return -1;
+		clKqPump();
+	}
+	unsigned k = 0;
+	while (k < n && cl_kq_i < cl_kq_n) ((unsigned char *)buf)[k++] = cl_kq[cl_kq_i++];
+	return (int)k;
+}
+
+static int clEnableRaw(void) {
+	HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+	DWORD m;
+	if (!GetConsoleMode(in, &m)) return -1;
+	if (!cl_raw_active) cl_orig_in_mode = m;
+	/* processed input keeps ctrl+c a console event (hkWinCtrl), as ISIG keeps it SIGINT */
+	if (!SetConsoleMode(in, ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_EXTENDED_FLAGS
+	                        | (cl_orig_in_mode & ENABLE_QUICK_EDIT_MODE))) return -1;
+	cl_raw_active = 1;
+	if (write(STDOUT_FILENO, "\x1b[?2004h", 8) < 0) {}
+	if (E.mouse_enabled && write(STDOUT_FILENO, "\x1b[?1000h\x1b[?1006h", 16) < 0) {}
+	return 0;
+}
+
+static void clDisableRaw(void) {
+	if (cl_raw_active) {
+		if (E.mouse_enabled && write(STDOUT_FILENO, "\x1b[?1006l\x1b[?1000l", 16) < 0) {}
+		if (write(STDOUT_FILENO, "\x1b[?2004l", 8) < 0) {}
+		SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), cl_orig_in_mode);
+		cl_raw_active = 0;
+	}
+}
+
+static BOOL WINAPI hkWinCtrl(DWORD type) {
+	if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT) return FALSE;
+	E.interrupt = 1;
+	return TRUE;
+}
+
+/* Once at start: UTF-8 both ways, escape sequences drawn rather than printed,
+   ctrl+c caught, and the event that wakes the reader. */
+static void hkWinConsoleInit(void) {
+	SetConsoleOutputCP(CP_UTF8);
+	SetConsoleCP(CP_UTF8);
+	HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+	DWORD m;
+	if (GetConsoleMode(out, &m) && SetConsoleMode(out, m | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) hk_win_vt = 1;
+	hk_wake_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+	SetConsoleCtrlHandler(hkWinCtrl, TRUE);
+	WSADATA wsa;
+	WSAStartup(MAKEWORD(2, 2), &wsa);   /* :remote on listens and links without --serve's own start */
 }
 #else
 static int clEnableRaw(void) { return -1; }
@@ -18688,6 +19208,9 @@ static int clTermCols(void) {
 #ifndef _WIN32
 	struct winsize ws;
 	if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != -1 && ws.ws_col > 0) return ws.ws_col;
+#else
+	int c, r;
+	if (clWinSize(&c, &r)) return c;
 #endif
 	return 80;
 #endif
@@ -18700,6 +19223,9 @@ static int clTermRows(void) {
 #ifndef _WIN32
 	struct winsize ws;
 	if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != -1 && ws.ws_row > 0) return ws.ws_row;
+#else
+	int c, r;
+	if (clWinSize(&c, &r)) return r;
 #endif
 	return 24;
 #endif
@@ -19258,11 +19784,15 @@ static int clReadLineRaw2(const char *prompt, char *out, size_t cap) {
 		ssize_t r;
 		/* A signal that landed while this thread was waiting on the tty lock
 		   interrupted no read; look before blocking in one. */
-#if !defined(_WIN32) && !defined(HAKO_WASM)
+#ifndef HAKO_WASM
 		if (cl_resize_until && !hk_need_stdin && !cl_turn_done) {
 			long left = cl_resize_until - hk_time_ms();
+#ifdef _WIN32
+			int pr = left > 0 ? clTtyWait((int)left) : 0;
+#else
 			struct pollfd pf = { STDIN_FILENO, POLLIN, 0 };
 			int pr = left > 0 ? poll(&pf, 1, (int)left) : 0;
+#endif
 			if (pr < 0 && errno == EINTR) {
 				if (cl_winch) {                  /* another resize: it restarts the wait */
 					cl_winch = 0;
@@ -19283,7 +19813,12 @@ static int clReadLineRaw2(const char *prompt, char *out, size_t cap) {
 			hkAgentsMidTurn(&G_AI);
 #endif
 		if (hk_need_stdin || cl_turn_done) { r = -1; errno = EINTR; }
+#ifdef _WIN32
+		/* no signal breaks a console read: wait for a key or a wake first */
+		else { clFrameYield(); r = clTtyWait(-1) < 0 ? -1 : read(STDIN_FILENO, &c, 1); clFrameResume(); }
+#else
 		else { clFrameYield(); r = read(STDIN_FILENO, &c, 1); clFrameResume(); }
+#endif
 		if (r <= 0) {
 			if (r < 0 && errno == EINTR && hk_need_stdin) {
 				buf[len] = '\0';
@@ -21213,7 +21748,7 @@ relayout:
 		char c;
 		ssize_t got;
 #if HK_ATTACH
-		if (hs_answer_armed && hs_wake[0] >= 0 && hkWaitKeyOrWake()) got = -3; else
+		if (hs_answer_armed && hsWakeReady() && hkWaitKeyOrWake()) got = -3; else
 #endif
 		got = read(STDIN_FILENO, &c, 1);
 		clFrameResume();
@@ -22198,6 +22733,37 @@ static int clServeMode(aiData *data, const char *dir) {
 #define HS_ECONNABORTED     WSAECONNABORTED
 #define HS_EWOULDBLOCK      WSAEWOULDBLOCK
 #define HS_EMFILE           WSAEMFILE
+#define SHUT_WR             SD_SEND
+#define SHUT_RDWR           SD_BOTH
+/* a second handle on the same socket, as dup() gives a second fd */
+static int hs_dup(int fd) {
+	WSAPROTOCOL_INFOW pi;
+	if (WSADuplicateSocketW((SOCKET)fd, GetCurrentProcessId(), &pi) != 0) return -1;
+	SOCKET d = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &pi, 0, 0);
+	return d == INVALID_SOCKET ? -1 : (int)d;
+}
+/* No socketpair: two loopback sockets, connected through a listener that
+   lives only for this call. The accepted end must be the one we dialed, or
+   another program on this machine slipped in first. */
+static int hs_socketpair(int sv[2]) {
+	SOCKET l = socket(AF_INET, SOCK_STREAM, 0), a = INVALID_SOCKET, c = INVALID_SOCKET;
+	struct sockaddr_in ad, me, peer; int al = sizeof ad, ml = sizeof me, pl = sizeof peer;
+	memset(&ad, 0, sizeof ad);
+	ad.sin_family = AF_INET; ad.sin_addr.s_addr = htonl(INADDR_LOOPBACK); ad.sin_port = 0;
+	if (l == INVALID_SOCKET) return -1;
+	if (bind(l, (struct sockaddr *)&ad, sizeof ad) || listen(l, 1) || getsockname(l, (struct sockaddr *)&ad, &al)) goto fail;
+	if ((c = socket(AF_INET, SOCK_STREAM, 0)) == INVALID_SOCKET || connect(c, (struct sockaddr *)&ad, sizeof ad)) goto fail;
+	if ((a = accept(l, (struct sockaddr *)&peer, &pl)) == INVALID_SOCKET) goto fail;
+	if (getsockname(c, (struct sockaddr *)&me, &ml) || me.sin_port != peer.sin_port || me.sin_addr.s_addr != peer.sin_addr.s_addr) goto fail;
+	closesocket(l);
+	sv[0] = (int)a; sv[1] = (int)c;
+	return 0;
+fail:
+	if (a != INVALID_SOCKET) closesocket(a);
+	if (c != INVALID_SOCKET) closesocket(c);
+	closesocket(l);
+	return -1;
+}
 #else
 #define hs_close(fd)        close(fd)
 #define hs_read(fd, b, n)   read((fd), (b), (n))
@@ -22207,13 +22773,16 @@ static int clServeMode(aiData *data, const char *dir) {
 #define HS_ECONNABORTED     ECONNABORTED
 #define HS_EWOULDBLOCK      EWOULDBLOCK
 #define HS_EMFILE           EMFILE
+#define hs_dup(fd)          dup(fd)
+#define hs_socketpair(sv)   socketpair(AF_UNIX, SOCK_STREAM, 0, (sv))
 #endif
 
 #define HS_RING     2048
 #define HS_QUEUE    32
 #define HS_BODY_MAX (1024 * 256)
 
-/* The studio UI is 340KB of byte array in this same translation unit, and there… */
+/* The studio UI, gzipped by embed.sh (about 105KB) and sent as is, so the
+   binary carries no inflate code and a third of the page's bytes. */
 #if defined(HAKO_EMBED_WEB) && defined(__has_include)
 #  if __has_include("hako_web.h")
 #    include "hako_web.h"
@@ -22402,12 +22971,18 @@ static int hsWriteAll(int fd, const char *buf, size_t len) {
 	return 0;
 }
 
-static void hsSend(int fd, const char *status, const char *ctype, const char *body, size_t len) {
-	char head[256];
+/* extra: whole header lines, each ending in \r\n, or "". */
+static void hsSendH(int fd, const char *status, const char *ctype, const char *extra, const char *body, size_t len) {
+	char head[320];
 	int n = snprintf(head, sizeof(head),
-		"HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
-		"Cache-Control: no-store\r\nConnection: close\r\n\r\n", status, ctype, len);
+		"HTTP/1.1 %s\r\nContent-Type: %s\r\n%sContent-Length: %zu\r\n"
+		"Cache-Control: no-store\r\nConnection: close\r\n\r\n", status, ctype, extra, len);
+	if (n < 0 || (size_t)n >= sizeof(head)) return;
 	if (hsWriteAll(fd, head, (size_t)n) == 0 && len) hsWriteAll(fd, body, len);
+}
+
+static void hsSend(int fd, const char *status, const char *ctype, const char *body, size_t len) {
+	hsSendH(fd, status, ctype, "", body, len);
 }
 
 static void hsSendJson(int fd, const char *body) {
@@ -23075,7 +23650,7 @@ static void hsServeEventsLoop(int fd) {
 	}
 }
 
-static void hsServeIndex(int fd) {
+static void hsServeIndex(int fd, const char *req) {
 	if (HS.web_dir) {
 		char path[PATH_MAX + 16];
 		snprintf(path, sizeof(path), "%s/index.html", HS.web_dir);
@@ -23095,8 +23670,20 @@ static void hsServeIndex(int fd) {
 		}
 	}
 #ifdef HS_EMBEDDED
-	hsSend(fd, "200 OK", "text/html; charset=utf-8", HAKO_WEB_INDEX, sizeof(HAKO_WEB_INDEX) - 1);
+	/* Every browser asks for gzip. Anything that does not is told how to ask,
+	   rather than handed bytes it cannot read. */
+	const char *ae = strcasestr(req, "\r\nAccept-Encoding:");
+	const char *eol = ae ? strstr(ae + 2, "\r\n") : NULL;
+	const char *gz = ae ? strcasestr(ae + 2, "gzip") : NULL;
+	if (gz && eol && gz < eol) {
+		hsSendH(fd, "200 OK", "text/html; charset=utf-8", "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n",
+		        (const char *)HAKO_WEB_INDEX_GZ, sizeof(HAKO_WEB_INDEX_GZ) - 1);
+	} else {
+		static const char msg[] = "the page is sent gzipped: open it in a browser (curl: --compressed)\n";
+		hsSendH(fd, "406 Not Acceptable", "text/plain; charset=utf-8", "Vary: Accept-Encoding\r\n", msg, sizeof(msg) - 1);
+	}
 #else
+	(void)req;
 	{
 		static const char msg[] =
 			"hako is serving, but this build has no web UI compiled in.\n\n"
@@ -23126,7 +23713,7 @@ static int hkInjectPushKind(const char *line, int kind) {
 	if (e) { e[0] = (char)kind; strcpy(e + 1, line); hs_inject[hs_inject_n++] = e; }
 	pthread_mutex_unlock(&hs_inject_lock);
 	if (!e) return 0;
-	if (hk_line_wait && g_main_thread_set) pthread_kill(g_main_thread, SIGUSR1);
+	if (hk_line_wait) hkWakeMain(SIGUSR1);
 	return 1;
 }
 static void hsInjectPush(const char *line) {
@@ -23575,16 +24162,16 @@ static void *hkTailThread(void *arg) {
 		if (d) closedir(d);
 		int moved = was_here && here != was_here;
 		was_here = here;
-		if (moved && hk_line_wait && g_main_thread_set) pthread_kill(g_main_thread, SIGUSR1);
+		if (moved && hk_line_wait) hkWakeMain(SIGUSR1);
 		struct stat st;
 		if (!p[0] || stat(p, &st) != 0) continue;
 		int grew = last >= 0 && (long)st.st_size != last;
 		last = (long)st.st_size;
 		if (!g_main_thread_set) continue;
-		if (grew && hk_line_wait) pthread_kill(g_main_thread, SIGUSR1);
+		if (grew && hk_line_wait) hkWakeMain(SIGUSR1);
 		else if ((grew || hk_tail_news) && hk_agent_busy && cl_composing) {   /* again while it waits on a half line */
 			hk_tail_news = 1;
-			pthread_kill(g_main_thread, SIGUSR2);
+			hkWakeMain(SIGUSR2);
 		}
 	}
 	return NULL;
@@ -23886,8 +24473,7 @@ static int hsAttachSettle(int pick) {
 		hkLogMessage("system", "approval answered on a remote device");
 		return (ans[0] == 'y' || ans[0] == 'Y' || ans[0] == 'a' || ans[0] == 'A') ? 0 : 1;
 	}
-	char d[16];
-	while (read(hs_wake[0], d, sizeof(d)) > 0) {}     /* a late phone answer must not close the next popup */
+	hsWakeDrain();     /* a late phone answer must not close the next popup */
 	if (HS.pending_tool_id) {
 		char line[128];
 		snprintf(line, sizeof(line), "{\"type\":\"tool_decision\",\"id\":%ld,\"answer\":\"%c\"}",
@@ -23909,8 +24495,7 @@ static int hsAttachSettleChoice(int pick, const char **items, int n) {
 		hkLogMessage("system", "choice answered on a remote device");
 		return hkChoiceIndex(ans, items, n);
 	}
-	char d[16];
-	while (read(hs_wake[0], d, sizeof(d)) > 0) {}
+	hsWakeDrain();
 	if (HS.pending_choice_id) {
 		char line[96];
 		snprintf(line, sizeof(line), "{\"type\":\"choice_decision\",\"id\":%ld}", HS.pending_choice_id);
@@ -23950,7 +24535,7 @@ static int hsRouteToTerminal(const char *type, const char *value) {
 static int hsApprove(const char *ans) {
 	int took = hsAnswerSet(ans);
 #if HK_ATTACH
-	if (took && hs_attached && hs_answer_armed && write(hs_wake[1], "x", 1) < 0) {}
+	if (took && hs_attached && hs_answer_armed) hsWakePoke();
 #endif
 	if (took && HS.pending_tool_id) {
 		char line[128];
@@ -24110,7 +24695,7 @@ static void *hsConnThread(void *arg) {
 	}
 
 	if (!strncmp(req, "GET / ", 6) || !strncmp(req, "GET /index.html", 15)) {
-		hsServeIndex(fd);
+		hsServeIndex(fd, req);
 	} else if (!strncmp(req, "GET /icon-180.png", 17) || !strncmp(req, "GET /apple-touch-icon", 21)
 	        || !strncmp(req, "GET /favicon", 12)) {
 #ifdef HAKO_WEB_HAVE_ICON
@@ -24523,9 +25108,7 @@ static int hsAttachOn(void) {
 	if (!hkRandomToken(HS.token, 24, "abcdefghijklmnopqrstuvwxyz0123456789")) return 0;
 	char cwd[PATH_MAX];
 	if (!getcwd(cwd, sizeof(cwd)) || !realpath(cwd, hs_root)) return 0;
-	if (pipe(hs_wake) != 0) return 0;
-	fcntl(hs_wake[0], F_SETFL, O_NONBLOCK);
-	fcntl(hs_wake[1], F_SETFL, O_NONBLOCK);
+	if (hsWakeOpen() != 0) return 0;
 	hs_listen_stop = 0;
 	hs_remote = 1;                     /* before the first request can arrive */
 	if (!hs_port_named) HS.port = 8787;    /* each :remote on tries the usual port first */
@@ -24533,8 +25116,7 @@ static int hsAttachOn(void) {
 	hs_port_named = 0;
 	if (srv < 0) {
 		hs_remote = 0;
-		close(hs_wake[0]); close(hs_wake[1]);
-		hs_wake[0] = hs_wake[1] = -1;
+		hsWakeClose();
 		return 0;
 	}
 	hsRingReset();
@@ -24610,7 +25192,7 @@ static int hkQrShow(aiData *data, const char *text) {
 #define HR_PEERS   8
 #define HR_STREAMS 32
 #define HR_CHUNK   49152
-enum { HR_HS = 1, HR_TP = 2, HR_LINK = 3, HR_PAIR = 4 };   /* frame kinds, the first byte */
+enum { HR_HS = 1, HR_TP = 2, HR_LINK = 3, HR_PAIR = 4, HR_AGAIN = 5 };   /* frame kinds, the first byte */
 enum { HR_DATA = 1, HR_EOF = 2, HR_RESET = 3 };      /* stream ops, after the 4-byte id */
 
 typedef struct { int sid, fd; } hrStream;
@@ -24673,7 +25255,7 @@ static int hrLoad(void) {
 		line[strcspn(line, "\r\n")] = '\0';
 		if (!strncmp(line, "key ", 4) && strlen(line) == 68 && !hkHexDec(hrm.s, line + 4, 32)) has_s = 1;
 		else if (!strncmp(line, "k ", 2) && strlen(line) == 66 && !hkHexDec(hr_k, line + 2, 32)) hr_has_k = 1;
-		else if (!strncmp(line, "acct ", 5) && strlen(line) == 21) snprintf(hr_acct, sizeof hr_acct, "%s", line + 5);
+		else if (!strncmp(line, "acct ", 5) && strlen(line) == 21) snprintf(hr_acct, sizeof hr_acct, "%.16s", line + 5);
 	}
 	if (f) fclose(f);
 	crypto_wipe(line, sizeof line);
@@ -24754,7 +25336,7 @@ static void *hrPumpThread(void *arg) {
 	free(arg);
 	uint8_t *buf = malloc(HR_CHUNK);
 	ssize_t n;
-	while (buf && (n = read(a.fd, buf, HR_CHUNK)) > 0) {
+	while (buf && (n = hs_read(a.fd, buf, HR_CHUNK)) > 0) {
 		pthread_mutex_lock(&hr_lock);
 		hrPeer *p = &hr_peers[a.peer];
 		int live = p->used && p->gen == a.gen && hrSendTp(p, a.sid, HR_DATA, buf, (size_t)n) == 0;
@@ -24766,7 +25348,7 @@ static void *hrPumpThread(void *arg) {
 	if (p->used && p->gen == a.gen) hrSendTp(p, a.sid, HR_EOF, NULL, 0);
 	for (int i = 0; i < HR_STREAMS; i++) if (p->st[i].fd == a.fd) p->st[i].fd = 0;
 	pthread_mutex_unlock(&hr_lock);
-	close(a.fd);
+	hs_close(a.fd);
 	free(buf);
 	return NULL;
 }
@@ -24797,7 +25379,7 @@ static hrPeer *hrPeerFor(const char *id, int make) {
 /* XXpsk3, this side answering. Message 1 starts (or restarts) a session; the
    peer's third message finishes it. */
 static void hrOnHandshake(const char *from, const uint8_t *m, size_t n) {
-	uint8_t out[512], pl[512];
+	uint8_t out[512] = { 0 }, pl[512];   /* zeroed: gcc cannot see the seal fills it before it is hashed */
 	pthread_mutex_lock(&hr_lock);
 	hrPeer *p = hrPeerFor(from, 1);
 	if (!p) { pthread_mutex_unlock(&hr_lock); return; }
@@ -24840,7 +25422,7 @@ static void hrOnTransport(const char *from, const uint8_t *m, size_t n) {
 	}
 	if (!st && op == HR_DATA && spare) {
 		int sv[2];
-		if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+		if (hs_socketpair(sv) == 0) {
 			hkCloexec(sv[0]); hkCloexec(sv[1]);
 			pthread_t t;
 			hrPump *a = malloc(sizeof *a);
@@ -24852,20 +25434,20 @@ static void hrOnTransport(const char *from, const uint8_t *m, size_t n) {
 					spare->sid = sid;
 					spare->fd = sv[1];
 					st = spare;
-				} else { free(a); shutdown(sv[1], SHUT_RDWR); close(sv[1]); }
-			} else { free(a); close(sv[0]); close(sv[1]); }
+				} else { free(a); shutdown(sv[1], SHUT_RDWR); hs_close(sv[1]); }
+			} else { free(a); hs_close(sv[0]); hs_close(sv[1]); }
 		}
 	}
 	/* the pump may close its fd once we let go of the lock: write through a dup */
-	int fd = st && op == HR_DATA ? dup(st->fd) : -1;
+	int fd = st && op == HR_DATA ? hs_dup(st->fd) : -1;
 	if (st && op != HR_DATA) shutdown(st->fd, op == HR_EOF ? SHUT_WR : SHUT_RDWR);
 	pthread_mutex_unlock(&hr_lock);
 	for (long o = 5; fd >= 0 && o < len; ) {
-		ssize_t w = write(fd, pl + o, (size_t)(len - o));
-		if (w <= 0) { if (w < 0 && errno == EINTR) continue; break; }
+		ssize_t w = hs_write(fd, pl + o, (size_t)(len - o));
+		if (w <= 0) { if (w < 0 && hs_errno() == HS_EINTR) continue; break; }
 		o += w;
 	}
-	if (fd >= 0) close(fd);
+	if (fd >= 0) hs_close(fd);
 	free(pl);
 }
 
@@ -25143,6 +25725,8 @@ static int hrBindRefused(const char *r) {
 static void *hrThread(void *arg) {
 	(void)arg;
 	static uint8_t buf[300 * 1024];
+	static char was[HR_PEERS][HR_ADDR];   /* who had a session when the link dropped */
+	int nwas = 0;
 	int wait = 1, said = 0, full_said = 0;
 	while (hr_on) {
 		/* the computer's key links it (once), then vouches for this folder's key */
@@ -25173,9 +25757,18 @@ static void *hrThread(void *arg) {
 		}
 		wait = 1;
 		hrPostName();
+		/* The sessions went with the old link and the pages were not told: one
+		   mid-turn kept "working" (its "done" went down the dead link) and held
+		   every new line in its queue. Ask each to handshake again; it replays
+		   what it missed from the ring. */
+		for (int i = 0; i < nwas; i++) { uint8_t f = HR_AGAIN; hkRelaySend(&hr, was[i], &f, 1); }
+		nwas = 0;
 		hrRead(&hr, buf, sizeof buf);
 		pthread_mutex_lock(&hr_lock);
-		for (int i = 0; i < HR_PEERS; i++) if (hr_peers[i].used) { hrPeerReset(&hr_peers[i]); hr_peers[i].used = 0; }
+		for (int i = 0; i < HR_PEERS; i++) if (hr_peers[i].used) {
+			if (hr_peers[i].ready) snprintf(was[nwas++], HR_ADDR, "%s", hr_peers[i].id);
+			hrPeerReset(&hr_peers[i]); hr_peers[i].used = 0;
+		}
 		pthread_mutex_unlock(&hr_lock);
 	}
 	return NULL;
@@ -25536,7 +26129,8 @@ static void clTurn(aiData *data, const char *line, int logged, const char *promp
 	hkVoiceAfterTurn(data);
 	if (E.interrupt) {
 		E.interrupt = 0;
-		aiAddHistory(data, "(interrupted)");
+		if (strncmp(hk_last_error, "(interrupted", 12))   /* the local engine already said so */
+			aiAddHistory(data, "(interrupted)");
 	}
 #if HK_ATTACH
 	else hkAgentsFromModel(data, data->current_response);   /* its @name paragraphs go to those hakos */
@@ -25616,6 +26210,10 @@ static int clRepl(aiData *data) {
 #else
 		n = clReadLineRaw(prompt, line, sizeof(line));
 #endif
+		/* A ^C at the prompt is SIGINT (raw mode keeps ISIG): it raised the turn's
+		   stop flag with no turn to stop, and the next line died at once as
+		   "(interrupted)". Whatever was stopped is over by the time a line comes */
+		if (n >= 0) E.interrupt = 0;
 		(void)from_agent;
 		int input_rows = cl_redraw_oldrows > 0 ? cl_redraw_oldrows : 1;
 		(void)input_rows;
@@ -25752,6 +26350,18 @@ static void clUsage(void) {
 int main(int argc, char **argv) {
 	static char outbuf[1 << 16];
 	setvbuf(stdout, outbuf, _IOFBF, sizeof outbuf);
+#ifdef _WIN32
+	hkWinConsoleInit();
+	/* Windows sets no HOME, and every path here starts from it (~/.hakorc, ~/.hako):
+	   take the profile folder, once, so children (hakm, a subagent) see the same */
+	if (!getenv("HOME") || !*getenv("HOME")) {
+		const char *up = getenv("USERPROFILE");
+		char hd[MAX_PATH];
+		if ((!up || !*up) && getenv("HOMEDRIVE") && getenv("HOMEPATH")
+		    && hkFmtFits(hd, sizeof hd, "%s%s", getenv("HOMEDRIVE"), getenv("HOMEPATH"))) up = hd;
+		if (up && *up) _putenv_s("HOME", up);
+	}
+#endif
 	/* set before anything saves: a subagent's model (HAKO_MODEL) is never the folder's */
 	hk_subagent = getenv("HAKO_AGENT_DEPTH") && atoi(getenv("HAKO_AGENT_DEPTH")) > 0 ? atoi(getenv("HAKO_AGENT_DEPTH")) : 0;
 	clInitConfig();
@@ -25855,6 +26465,8 @@ int main(int argc, char **argv) {
 #if !defined(_WIN32) && !defined(HAKO_WASM)
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGINT, clSigint);
+	signal(SIGHUP, hkHangup);
+	signal(SIGTERM, hkHangup);
 #endif
 
 	/* json output owns stdout: no spinner, no color, no splash. Applied after

@@ -63,6 +63,20 @@ start
 	&& ok "a LAN origin (phone over --lan) still posts" || no "a LAN origin was refused"
 finish
 
+# The page compiled in (make WEB=1) is stored gzipped and sent as is: a third of
+# the bytes in the binary, no inflate code. A client that does not ask for gzip
+# is told how, not handed bytes it cannot read.
+start
+if [ "$(code "$U/")" = 503 ]; then
+	ok "no page compiled in, page checks skipped (make WEB=1 test-serve runs them)"
+else
+	curl -s -D "$T/hd" -o "$T/page" -H 'Accept-Encoding: gzip, deflate, br' "$U/"
+	grep -qi '^Content-Encoding: gzip' "$T/hd" && ok "the page goes out gzipped" || no "the page went out without Content-Encoding: gzip"
+	gzip -dc <"$T/page" 2>/dev/null | grep -q '<title>hako</title>' && ok "and it unzips to the studio page" || no "the gzipped page did not unzip to the studio page"
+	[ "$(code "$U/")" = 406 ] && ok "a client that takes no gzip gets 406" || no "a client that takes no gzip was sent the page"
+fi
+finish
+
 # With --token, a tunnel's https origin is fine once the token cookie is shown.
 rm -rf "$T/h" "$T/p"; mkdir -p "$T/h" "$T/p"
 HOME="$T/h" "$BIN" --serve --port $P --token t0ken42 --dir "$T/p" </dev/null >"$T/serve.out" 2>&1 &

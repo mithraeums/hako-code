@@ -73,6 +73,7 @@ jobs:
         run: |
           make RELEASE=1 WEB=1
           ./hako --version
+          make RELEASE=1 WEB=1 test-serve     # the shipped binary, page compiled in
           mkdir -p ${{ matrix.staging }}
           cp hako README.md LICENSE ${{ matrix.staging }}/
           [ -f icon/hako.png ] && cp icon/hako.png ${{ matrix.staging }}/ || true
@@ -122,6 +123,26 @@ jobs:
           [ -f icon/hako.ico ] && cp icon/hako.ico ${{ matrix.staging }}/ || true
           zip -r ${{ matrix.artifact }} ${{ matrix.staging }}
           (cd ${{ matrix.staging }} && sha256sum hako.exe > ../${{ matrix.sha }})
+
+      # A real turn, from PowerShell, outside MSYS (which has a /tmp and a shell
+      # of its own): every request once went through cmd.exe in POSIX quoting to a
+      # /tmp that stock Windows lacks, and --version never noticed.
+      - name: Smoke (windows, a turn against a fake API)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $h = Join-Path $env:RUNNER_TEMP "hk"
+          New-Item -ItemType Directory -Force (Join-Path $h ".hako") | Out-Null
+          [IO.File]::WriteAllText((Join-Path $h ".hakorc"), "ai_provider=anthropic`nai_model=claude-haiku-4-5`nai_endpoint=http://127.0.0.1:18911`nshow_splash=0`n")
+          [IO.File]::WriteAllText((Join-Path $h ".hako\state"), "ai_provider=anthropic`nai_oauth_provider=anthropic`nai_api_key=fake-token`nai_oauth_refresh=r`nai_oauth_expires_at=4102444800`n")
+          Remove-Item Env:HOME -ErrorAction SilentlyContinue   # stock Windows has none: hako takes USERPROFILE
+          $env:USERPROFILE = $h
+          $srv = Start-Process python -ArgumentList "tools/tty/fakeanthropic.py", "18911", (Join-Path $env:RUNNER_TEMP "anth.log") -PassThru
+          Start-Sleep -Seconds 2
+          $out = (& .\hako.exe -p "hello there" --output-format json) -join "`n"
+          Stop-Process -Id $srv.Id
+          Write-Output $out
+          if ($out -notmatch "Here is a longer") { Write-Error "no answer on Windows"; exit 1 }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
