@@ -85,11 +85,13 @@ class Run:
                 else: idle_cb(list(self.screen.display))
                 busy = False
         return True
-    def wait_for(self, text, secs=20):
+    def wait_for(self, text, secs=20, fatal=True):
+        """fatal=False: False on timeout, for a check (a fixed pump before one failed under load)."""
         end = time.time() + secs
         while time.time() < end:
             self.pump(0.2)
             if any(text in l for l in self.screen.display): return True
+        if not fatal: return False
         raise SystemExit(f"timeout waiting for {text!r}\n" + "\n".join(self.screen.display))
     def send(self, s): os.write(self.fd, s.encode())
     def resize(self, cols, rows=ROWS):
@@ -444,11 +446,18 @@ r.close()
 r = start()
 r.send("hello there\r"); r.wait_for("Okay, here is", 30); settle(r); r.pump(0.5)
 mark = len(r.raw)
+# hako draws once the window has been still for CL_RESIZE_SETTLE_MS (150): a gap
+# that long between two of ours (this side stalled under load) is a pause in the
+# drag, and a draw for it is right. Count those, so only a draw mid-burst fails.
+stops, last = 0, None
 for w in range(120, 84, -3):
+    now = time.time()
+    if last is not None and now - last >= 0.15: stops += 1
+    last = now
     r.resize(w); r.pump(0.01)
 r.pump(0.8)
 draws = len(re.findall(rb"\x1b\[2K  \x1b\[[0-9;]*m\xe2\x94\x80", r.raw[mark:])) // 2   # two rules per bar
-check(draws == 1, f"a burst of 12 resizes redraws the bar once, after it settles (drew {draws})")
+check(1 <= draws <= 1 + stops, f"a burst of 12 resizes redraws the bar once, after it settles (drew {draws}, pauses {stops})")
 check(len(rule_rows(r.all_lines())) == 2, "and the buffer holds exactly one bar")
 r.send("still here"); r.pump(0.4)
 check(any("still here" in l for l in r.lines()), "typing after a drag lands in the field")
@@ -526,8 +535,8 @@ r.send("keep me please"); r.pump(0.5)
 r.send("\x0f"); r.pump(0.8)
 r.send("q"); r.pump(0.8)
 check(any("keep me please" in l for l in r.lines()), "the typed line survives opening and closing the transcript", r)
-r.send(" ok"); r.pump(0.4)
-check(any("keep me please ok" in l for l in r.lines()), "and typing continues at its end", r)
+r.send(" ok")
+check(r.wait_for("keep me please ok", 5, fatal=False), "and typing continues at its end", r)
 r.close()
 
 # ---- 3o. "always" is silent from then on — say so once, or ask mode looks broken.
@@ -741,6 +750,12 @@ pp = subprocess.run([HAKO, "--pipe"], input=b'{"type":"prompt","text":"hi"}\n', 
                     env=dict(os.environ, HOME=HOME, HAKO_HAKM=dead), timeout=30)
 out = pp.stdout.decode("utf-8", "replace")
 check("not MLF2" in out and '"type":"done"' in out, "--pipe ends a turn with done even when the engine died")
+# ...and with no engine installed at all, the error names the one-line
+# installer: it said "cd hako && make", a source build, to a brand-new user.
+env = dict(os.environ, HOME=HOME, PATH="/usr/bin:/bin"); env.pop("HAKO_HAKM", None)
+pp = subprocess.run([HAKO, "-p", "hi", "--output-format", "json"], capture_output=True, cwd=PROJ, env=env, timeout=30)
+out = pp.stdout.decode("utf-8", "replace") + pp.stderr.decode("utf-8", "replace")
+check("hakm.sh" in out and "cd hako" not in out, "no engine at all: the error gives the installer, not a source build")
 
 # ---- 3s. A menu comes and goes without a trace: no echoed command, no
 # "theme: unchanged", nothing in scrollback. :login opens the sign-ins; API keys
@@ -968,6 +983,34 @@ r.close()
 r = start(engine="slowhakm.py")                 # stopped while it thinks: no word from the engine yet
 r.send("hello\r"); r.pump(1.5); r.send("\x03"); r.pump(1.5)
 check(not any("engine unavailable" in l for l in r.all_lines()), "ctrl+c while the model thinks says interrupted, not that the engine is gone", r)
+check(len([l for l in r.all_lines() if "(interrupted" in l]) == 1, "and says it once, not twice (12-02 phone)", r)
+r.close()
+os.environ["HAKO_FAKE_DELAY"] = "2"; os.environ["HAKO_FAKE_STOP"] = "1"
+r = start(engine="slowhakm.py")                 # engine v0.0.11: SIGUSR1 stops the reply, the engine lives on
+r.send("hello\r"); r.pump(1.0); r.send("\x03"); r.pump(1.5)
+said = [l for l in r.all_lines() if "(interrupted" in l]
+check(len(said) == 1 and "engine stopped" not in said[0], f"a stop the engine answers says (interrupted), the engine is not gone ({said})", r)
+r.send("again\r"); r.wait_for("Here it is", 10); r.pump(0.5)
+check(any("Here it is" in l for l in r.all_lines()), "the next turn answers from the same engine", r)
+spawns = open(FAKE_LOG).read().count("spawn") if os.path.exists(FAKE_LOG) else 0
+check(spawns == 1, f"no respawn after a stop: the engine and its cache live on ({spawns} starts)", r)
+r.close()
+os.environ["HAKO_FAKE_DELAY"] = "30"
+r = start(engine="slowhakm.py")                 # its own process group: a closed terminal no longer hangs it up
+r.send("hello\r"); r.pump(1.0)
+epid = int(open(FAKE_LOG).read().split()[1])
+os.kill(r.pid, signal.SIGHUP); r.pump(1.0)
+import subprocess
+st = subprocess.run(["ps", "-o", "stat=", "-p", str(epid)], capture_output=True, text=True).stdout.strip()
+alive = bool(st) and not st.startswith("Z")   # a zombie is dead, only not yet reaped
+check(not alive, f"a hung-up hako takes its busy engine with it (engine: {st or 'gone'})", r)
+if alive: os.kill(epid, signal.SIGKILL)
+del os.environ["HAKO_FAKE_STOP"]; os.environ["HAKO_FAKE_DELAY"] = "0"
+r = start(engine="slowhakm.py")                 # ^C at the prompt is SIGINT: it left the stop flag up for the next turn
+r.send("one\r"); r.wait_for("Here it is", 10); r.pump(1.0)
+r.send("\x03"); r.pump(0.8); r.send("two\r"); r.pump(2.5)
+check(len([l for l in r.all_lines() if "Here it is" in l]) == 2 and not any("(interrupted" in l for l in r.all_lines()),
+      "a ctrl+c at the prompt does not stop the next turn", r)
 r.close()
 os.environ["HAKO_FAKE_DELAY"] = "0"
 

@@ -3,6 +3,30 @@
 All notable changes to hako-code. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project follows semver (`v0.1.x` is pre-1.0; expect breaking changes between minor versions).
 
+## [v0.4.6] - 2026-12-03
+
+### added
+- Windows: `:remote on`, as on macOS, Linux and BSD: a phone signed in to studio drives this hako through the relay, answers its approvals, and picks up again when the link comes back
+- Windows: the terminal as everywhere else, the bar, keys as they are typed, menus by arrow, color and markdown; ctrl+c stops a turn
+- Windows: local models, through `hakm.exe` in `%USERPROFILE%\.hako\bin` (or on PATH), started and spoken to as on the other systems
+
+### changed
+- `--serve`: the studio page inside hako is gzipped once at build time and sent as it is, so hako is about a fifth smaller; a client that does not take gzip gets a 406 that says so (curl: `--compressed`)
+- with no engine installed, a local model's error gives the one-line installer (`curl -fsSL https://mithraeums.github.io/hakm.sh | sh`) instead of a source build
+- stopping a local model keeps the engine running (engine v0.0.11 or later): it ends the reply and keeps the chat it had already read, so the next turn starts in seconds instead of reading the whole chat again; an older engine restarts as before
+- a local model that loops on the same text keeps one copy of it in the chat (engine v0.0.11 or later), with a note under the reply
+
+### fixed
+- Windows: no request reached a provider on a stock install; curl went through cmd.exe in another shell's quoting and wrote its files to a `/tmp` Windows does not have. curl is started directly now, its files in Windows' own temp folder
+- Windows: trust could not be granted in any folder ("could not grant"); a project's state folder kept the `C:\` of its path
+- Windows: no color, no bar, no menus; the console was never told to draw escape codes, so hako ran in a bare line mode
+- Windows: nothing under `~` was found (the rc, chats, logins, trust), since Windows sets no `HOME`; the profile folder stands in for it
+- `:remote on`: when hako's link to the relay dropped and came back, the phone's session went quiet without a word, and a phone mid-turn stayed "working" and queued everything typed; hako tells each phone to connect again once the link is back, and the page picks up where it left off, the end of the turn included
+- the Windows build warned about an unused variable
+- stopping a local model's turn said "interrupted" twice; once now
+- a ctrl+c at an empty prompt cancelled the next message before it started; it cancels nothing now
+- studio (embedded in `--serve`): read aloud on an iPhone speaks at the first tap, and a reply streaming in wears its hako's name from the start
+
 ## [v0.4.5] - 2026-11-30
 
 ### changed
