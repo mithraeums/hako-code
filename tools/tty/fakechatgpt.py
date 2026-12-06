@@ -6,6 +6,9 @@ Replies are chosen from the last input item:
   "GPTTOOL"   -> prose, then a text-dialect tool call, then prose on the follow-up
   "GPTGOESON" -> a tool call, then prose that invents its result; this API has no
                  stop sequences, so hako has to hang up at </tool> itself
+  "GPTFN"     -> the API's own function calls, as GPT makes them: a line saying what
+                 it does next, then the call (list_dir, then read_file fn.txt), then
+                 "FN DONE <what it read>"; the old text-only hako stopped after the line
   anything else -> a short answer, streamed in 3-character deltas
 GET /models answers with a codex-shaped catalog ("slug" keys). Each request is
 appended to LOGFILE as one JSON line: path, the headers hako sent, and the body."""
@@ -46,8 +49,20 @@ def repeat_scene(prompt, c, first):
         return "REREAD SAW SECONDLINE"
     return call("write_file", {"path": "r.txt", "content": "SECONDLINE\n"})
 
+def fn_scene(items):
+    """GPTFN: one step per function_call_output since the prompt."""
+    start = max(i for i, it in enumerate(items) if it.get("role") == "user" and "GPTFN" in text_of(it))
+    outs = [it for it in items[start:] if it.get("type") == "function_call_output"]
+    if not outs:
+        return {"text": "Checking the folder.", "calls": [("list_dir", {"path": "."})]}
+    if len(outs) == 1:
+        return {"text": "Now reading it.", "calls": [("read_file", {"path": "fn.txt"})]}
+    return {"text": "FN DONE " + " ".join(outs[-1].get("output", "").split()), "calls": []}
+
 def reply_for(body):
     items = body.get("input", [])
+    if any(it.get("role") == "user" and "GPTFN" in text_of(it) for it in items):
+        return fn_scene(items)
     last = items[-1] if items else {}
     c = text_of(last)
     prompts = [text_of(i) for i in items if i.get("role") == "user" and "<observation" not in text_of(i)]
@@ -121,10 +136,25 @@ class H(BaseHTTPRequestHandler):
 
         try:
             ev({"type": "response.created", "response": {"id": "resp_1", "usage": None}})
-            for piece in chunks(reply_for(body)):
+            rep = reply_for(body)
+            text, calls = (rep["text"], rep["calls"]) if isinstance(rep, dict) else (rep, [])
+            for piece in chunks(text):
                 ev({"type": "response.output_text.delta", "item_id": "msg_1",
                     "output_index": 0, "content_index": 0, "delta": piece})
                 time.sleep(0.02)
+            for k, (name, args) in enumerate(calls):
+                cid = "call_fn%d" % sum(1 for it in body.get("input", []) if it.get("type") == "function_call")
+                a = json.dumps(args)
+                ev({"type": "response.output_item.added", "output_index": k + 1,
+                    "item": {"id": "fc_%d" % k, "type": "function_call", "status": "in_progress",
+                             "arguments": "", "call_id": cid, "name": name}})
+                for piece in chunks(a, 5):
+                    ev({"type": "response.function_call_arguments.delta", "item_id": "fc_%d" % k,
+                        "output_index": k + 1, "delta": piece})
+                # arguments before name, as the API orders them
+                ev({"type": "response.output_item.done", "output_index": k + 1,
+                    "item": {"id": "fc_%d" % k, "type": "function_call", "status": "completed",
+                             "arguments": a, "call_id": cid, "name": name}})
             ev({"type": "response.completed",
                 "response": {"id": "resp_1", "usage": {"input_tokens": 42, "output_tokens": 7}}})
         except (BrokenPipeError, ConnectionResetError):

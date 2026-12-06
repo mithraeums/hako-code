@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako-code/releases"><img src="https://img.shields.io/badge/version-v0.4.6-ece7da?style=flat-square&labelColor=14130f" alt="v0.4.6"/></a>
+  <a href="https://github.com/mithraeums/hako-code/releases"><img src="https://img.shields.io/badge/version-v0.4.7-ece7da?style=flat-square&labelColor=14130f" alt="v0.4.7"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/C99-single%20file-ece7da?style=flat-square&labelColor=14130f" alt="C99 single file"/>
   <img src="https://img.shields.io/badge/providers-14-ece7da?style=flat-square&labelColor=14130f" alt="14 providers"/>
@@ -374,7 +374,16 @@ Browse the catalog: [mithraeums/skills](https://github.com/mithraeums/skills).
 
 ## Change Log
 
-### Latest: v0.4.6
+### Latest: v0.4.7
+
+- **ChatGPT keeps working.** With a ChatGPT sign-in, GPT gets hako's tools as real function calls, so a task runs to the end instead of stopping after each step to say what it would do next.
+- **Room to work.** A cloud model gets up to 100 tool steps a turn (a local model keeps 25), and Claude and GPT-5 write a big file in one reply. hako says when your plan's window passes 80 and 90 percent, and when a rate limit lifts.
+- **Chats that hold.** Studio on your computer or your phone shows the chat hako picked back up, a new chat is a new chat, view all lists every folder's chats, and a phone that reconnects shows the whole chat.
+- **Nothing lost on a bad connection.** A message sent from your phone as its network drops is sent again and runs once.
+- **Sturdier underneath.** A file is written whole or not at all, a local model no longer stalls after hundreds of turns, and what the fuzzer and the sanitizers found is fixed.
+- **Claude sign-in.** A code from any sign-in link works, and a model your sign-in cannot use says so plainly and leaves the list.
+
+### v0.4.6
 
 - **Windows, for real.** Requests reach the provider on a stock install, trust grants, and the terminal has the bar, menus and color it has everywhere else. Until now it only worked where a developer's shell had filled the gaps.
 - **`:remote on` on Windows.** A phone drives a Windows hako through the relay the way it drives a Mac: turns, approvals, and picking up again after the link drops.

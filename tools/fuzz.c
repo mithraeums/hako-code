@@ -7,6 +7,7 @@
    seeded mutator run under ASan + UBSan: `make fuzz` (FUZZ_ITERS=N to change
    the budget, FUZZ_SEED=N to replay a run). A crash prints the seed and the
    iteration, and the input is written to hako-fuzz-crash.txt. */
+#define HAKO_UNIT 1     /* hkHakmReply: the app's engine reply, built for wasm and tests */
 #include "hako.c"
 #undef main
 
@@ -36,6 +37,12 @@ static const char *SEEDS[] = {
 	"<tool_name=\"grep\"><invoke><parameter name=\"pattern\">x</parameter></invoke></tool_name>",
 	"<invoke name=\"write_file\"><parameter name=\"path\">a</parameter><parameter name=\"content\">x</parameter></invoke>",
 	"<tool_name=\"grep\"><invoke><parameter name=\"pattern\">x</parameter></invoke></tool_name>",
+	"{\"ts\":1,\"role\":\"user\",\"content\":\"hi there\",\"by\":\"sho\",\"to\":\"claude\"}\n{\"ts\":2,\"role\":\"assistant\",\"content\":\"<tool name=\\\"list_dir\\\">{}</tool>\",\"provider\":\"mithraeum\",\"model\":\"hako-sho\"}\n{\"ts\":3,\"role\":\"result\",\"content\":\"a.c\\nb.c\"}\n{\"role\":\"meta\",\"name\":\"x\",\"color\":\"red\"}\n{\"role\":\"join\",\"by\":\"sho\",\"with\":\"claude\"}",
+	"\n\nR11\nhello world",
+	"E39\nconversation exceeds the context window",
+	"GET /api/find?name=a%20b&child=c&t=0123456789abcdef HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nOrigin: http://localhost:7878\r\nX-Hako-Token: 0123456789abcdef\r\nCookie: a=b; hako_token=0123456789abcdef\r\n\r\n",
+	"{\"role\":\"assistant\",\"content\":\"ok\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"run_shell\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]}",
+	"{\"tool_call_id\":\"c1\",\"content\":\"a.c\\nb.c\"}",
 };
 #define NSEEDS (int)(sizeof(SEEDS) / sizeof(SEEDS[0]))
 
@@ -44,6 +51,7 @@ static const char *DICT[] = {
 	"{", "}", "[", "]", "\"", "\\", "\\\"", "\\\\", "\\u", "\\ud83d", ":", ",", "(", ")", "=",
 	"data: ", "\n", "\r\n", "```", "**", "`", "#", "- [ ] ", "&amp;", "&#", "<", ">", "\t",
 	"\xE7\xAE\xB1", "\xF0\x9F", "\xC3", "\"content\"", "\"text\"", "\"input\"", "\"type\"",
+"\"role\":\"user\"", "\"role\":\"assistant\"", "\"by\"", "\"to\"", "R", "E", "\r\n\r\n", "Host: ", "Origin: ", "X-Hako-Token: ", "hako_token=", "?", "&", "%", "\"tool_calls\"", "\"tool_call_id\"",
 };
 #define NDICT (int)(sizeof(DICT) / sizeof(DICT[0]))
 
@@ -120,6 +128,20 @@ static void run_one(const char *s, size_t len) {
 		if (n >= sizeof(line)) n = sizeof(line) - 1; memcpy(line, p, n); line[n] = '\0';
 		free(hkSseFeed(&a, line)); p += n; if (*p == '\n') p++; else if (!e) break; }
 	  free(hkSseFinish(&a)); hkSseFree(&a); }
+	{ char *eng = NULL; free(hkHakmReply(s, &eng)); free(eng); free(hkHakmReply(s, NULL)); }
+	free(hkResponsesItems("assistant", s));
+	free(hkResponsesItems("tool", s));
+	free(hkRowContent(s));
+	{ char who[24]; hkRowField(s, "by", who, sizeof who); hkRowField(s, "to", who, sizeof who); }
+	free(hkPlainShown(s));
+	{ char *c = strdup(s); if (c) { hkDropLinesTo(c, "sho"); free(c); } }
+	{ char *c = strdup(s), *save = c, *l, *lines[64]; int n = 0;   /* a session log, as a resume reads it */
+	  while (c && n < 64 && (l = hkNextLine(&save)) != NULL) lines[n++] = l;
+	  free(hkResumeDigest(lines, n, n > 1 ? 1 : -1)); free(c); }
+	/* what a --serve or :remote listener reads off a socket (a tunnel makes it anyone's) */
+	(void)hsAuthOk(s); (void)hsHostOk(s); (void)hsOriginOk(s);
+	{ char v[256]; hsQueryParam(s, "name", v, sizeof v); hsQueryParam(s, "t", v, sizeof v); (void)hsSafeName(s, v, sizeof v); }
+	{ char st[512]; (void)hkStatusSeq(st, sizeof st, "blocked", "question", s); }   /* a question as Rex's msg */
 }
 
 int main(void) {
@@ -127,6 +149,7 @@ int main(void) {
 	rng = getenv("FUZZ_SEED") ? strtoull(getenv("FUZZ_SEED"), NULL, 10) : (unsigned long long)time(NULL);
 	unsigned long long seed = rng;
 	if (!rng) rng = 88172645463325252ULL;
+	snprintf(HS.token, sizeof HS.token, "%s", "0123456789abcdef");
 	signal(SIGALRM, on_hang);
 	int devnull = open("/dev/null", O_WRONLY);
 	fflush(stdout);

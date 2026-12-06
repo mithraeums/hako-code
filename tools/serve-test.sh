@@ -138,6 +138,15 @@ grep -q '(sent while you were working) also STEERED please' "$T/fake.log" && ok 
 # :say, a line between the people on the chat: a page draws it as one (it was only in the log)
 post slash ':say hello people' >/dev/null; evn '"role":"chat"' 1
 grep -q '"type":"message","role":"chat","by":"[^"]*","text":"hello people"' "$T/ev" && ok ":say reaches the page as a chat line" || no ":say never reached the page"
+# 12-05: a page whose connection dropped mid-request asks again with the same id, not
+# knowing if the first arrived (a message sent as the network dropped was lost): it runs once
+d0=$(dones)
+curl -s -H "$K" -H 'X-Hako-Once: chaos-test-0001' -X POST --data 'ONCE please' "$U/api/prompt" >/dev/null
+r2=$(curl -s -H "$K" -H 'X-Hako-Once: chaos-test-0001' -X POST --data 'ONCE please' "$U/api/prompt")
+evn '"type":"done"' $((d0 + 1)); sleep 0.8
+case "$r2" in *'"again":true'*) ok "a request asked again with its id is answered, not run";; *) no "the same request id ran twice ($r2)";; esac
+[ "$(grep -c '"role":"user","text":"ONCE please"' "$T/ev")" = 1 ] && ok "and the message is in the chat once" || no "the message went in twice"
+[ "$(dones)" = $((d0 + 1)) ] && ok "one turn for it" || no "two turns for one message"
 # one no tool round took (the turn stopped): the next prompt, not lost
 d0=$(dones); post prompt 'TOOL left' >/dev/null; evn '"type":"tool_request"' 5
 post steer 'LEFTOVER line' >/dev/null; post stop >/dev/null; evn '"type":"done"' $((d0 + 2))
@@ -205,11 +214,51 @@ rm -f "$T/rc"
 init=$(printf '{"type":"quit"}\n' | HOME="$T/h" "$BIN" --pipe 2>/dev/null | head -1)
 case $init in *'"type":"init"'*'"commands":[{'*'"n":"theme"'*) ok "--pipe init carries the command table";; *) no "init has no commands: $init";; esac
 
+# 12-05: a chat picked back up (hako --serve starting, a folder opened) is drawn on the
+# page: hako marks where its rows belong (the page came up empty over a chat that went
+# on), the list of every folder's chats has each folder by its own path, and a folder
+# opens in a chat named with it (studio's list of every folder's chats)
+rm -rf "$T/h" "$T/p" "$T/other-place"; mkdir -p "$T/h/.hako" "$T/p" "$T/other-place"
+now=$(date +%s)
+key() { (cd "$1" && pwd -P) | tr '/' '-'; }
+KP=$(key "$T/p"); KO=$(key "$T/other-place")
+mkdir -p "$T/h/.hako/projects/$KP/sessions" "$T/h/.hako/projects/$KO/sessions"
+printf '{"role":"user","content":"an earlier question"}\n{"role":"assistant","content":"an earlier answer"}\n' >"$T/h/.hako/projects/$KP/sessions/aaaa0001.jsonl"
+printf 'session_id=aaaa0001\nsession_started=%s\nsession_last_used=%s\nsession_turn_count=1\n' $((now - 600)) $((now - 60)) >"$T/h/.hako/projects/$KP/state"
+printf '{"role":"user","content":"a chat elsewhere"}\n{"role":"assistant","content":"noted"}\n{"role":"user","content":"and more"}\n' >"$T/h/.hako/projects/$KO/sessions/bbbb0002.jsonl"
+HOME="$T/h" "$BIN" --serve --port $P --dir "$T/p" </dev/null >"$T/serve.out" 2>&1 &
+pid=$!; i=0; until curl -s -o /dev/null "$U/api/state" || [ $i -ge 50 ]; do sleep 0.1; i=$((i+1)); done
+curl -s -N "$U/api/events" >"$T/ev" 2>/dev/null &
+cp=$!; sleep 0.5
+grep -q '"type":"history","session":"aaaa0001","rows":2' "$T/ev" && ok "a chat picked back up at the start is marked for the page, with its rows" || no "no history mark at the start"
+# a chat opened from the list: marked too, and what a page replays when it connects again
+# starts at that mark (a phone back from sleep showed only what came after)
+slash ':resume aaaa0001'; sleep 0.8
+[ "$(grep -c '"type":"history","session":"aaaa0001"' "$T/ev")" -ge 2 ] && ok ":resume marks the chat for the page too" || no "no history mark on :resume"
+curl -s -N --max-time 1 "$U/api/events" >"$T/ev2" 2>/dev/null
+grep -m1 '^data:' "$T/ev2" | grep -q '"type":"history","session":"aaaa0001"' && ok "and a page connecting again replays from that mark" || no "a reconnect replays from before the resume: $(grep -m1 '^data:' "$T/ev2" | cut -c1-120)"
+case $(curl -s "$U/api/state") in *'"historymark"'*) ok "state offers historymark";; *) no "no historymark cap";; esac
+RP=$(cd "$T/p" && pwd -P); RO=$(cd "$T/other-place" && pwd -P)
+all=$(curl -s "$U/api/sessions?all=1")
+case $all in *'"folders":[{"dir":"'"$RP"'","name":"p","here":true'*) ok "every folder's chats: this folder first, by its path";; *) no "this folder not first: $(printf %s "$all" | cut -c1-200)";; esac
+case $all in *'"dir":"'"$RO"'","name":"other-place","here":false,"chats":[{"id":"bbbb0002","title":"a chat elsewhere"'*) ok "and another folder by its real path (the - in its name kept)";; *) no "the other folder: $(printf %s "$all" | cut -c1-300)";; esac
+case $(curl -s "$U/api/state") in *'"allchats"'*) ok "state offers allchats";; *) no "no allchats cap";; esac
+printf '%s\nbbbb0002' "$RO" | curl -s -o /dev/null -X POST --data-binary @- "$U/api/open"; sleep 1
+case $(curl -s "$U/api/state") in *'"session":"bbbb0002"'*) ok "a folder opens in the chat named with it";; *) no "the folder opened in another chat";; esac
+grep -q '"type":"history","session":"bbbb0002","rows":3' "$T/ev" && ok "and that chat is marked for the page" || no "no history mark for the chat opened"
+case $(printf '%s\n../x' "$RO" | curl -s -X POST --data-binary @- "$U/api/open") in *false*) ok "a chat name that is not one is refused";; *) no "took ../x as a chat";; esac
+slash ':session new'; sleep 0.8
+curl -s -N --max-time 1 "$U/api/events" >"$T/ev2" 2>/dev/null
+grep -q '"session":"aaaa0001"\|"session":"bbbb0002"\|"type":"history"' "$T/ev2" && no "a new chat's replay still has the old chats" || ok "a new chat's replay has none of the old chats"
+finish
+
 # 11-25: over a ChatGPT sign-in the reply streams in small pieces, and a "<t" sent
 # before "ool" arrived reached the phone as a row of its own ("HAKO <")
 GP=${HAKO_TEST_GPORT:-18913}
 python3 "$(cd "$(dirname "$0")" && pwd)/tty/fakechatgpt.py" $GP "$T/gpt.log" &
 gpid=$!
+# the fake listening before hako asks it: a cold python lost that race once in a gate run (12-05)
+i=0; until python3 -c "import socket; socket.create_connection(('127.0.0.1', $GP), 0.2)" 2>/dev/null || [ $i -ge 50 ]; do sleep 0.1; i=$((i+1)); done
 rm -rf "$T/h" "$T/p"; mkdir -p "$T/h/.hako" "$T/p"
 printf 'ai_provider=openai\nai_model=gpt-5.5\nai_endpoint=http://127.0.0.1:%s/backend-api/codex\nshow_splash=0\nai_auto_approve=1\n' $GP >"$T/h/.hakorc"
 jwt=$(python3 -c 'import base64,json

@@ -15,7 +15,7 @@ end with 3c/3d/3i. Getting this wrong has produced three false "regressions".
 
 Needs: python3 + `pip install pyte`. Usage: HAKO_BIN=./hako python3 tools/tty/harness.py
 Everything runs under a throwaway HOME in $TMPDIR; your real ~/.hako is untouched."""
-import os, pty, sys, time, select, struct, fcntl, termios, signal, re, json, shutil, tempfile
+import os, pty, sys, base64, time, select, struct, fcntl, termios, signal, re, json, shutil, tempfile
 try:
     import pyte
 except ImportError:
@@ -335,7 +335,12 @@ os.environ["HAKO_FAKE_DELAY"] = "0"
 # ---- 3k2b. Rex shows a pane working, waiting on you or done from OSC 7501 (what
 # Claude Code sends). hako said nothing, so its pane looked idle through every
 # turn and every approval. Only where the terminal reads it: elsewhere, no bytes.
-def st7501(raw): return re.findall(rb"\x1b\]7501;([^\x1b]*)\x1b\\", raw)
+def st7501(raw, why=False):                   # the reports, msg (why, base64) left out unless asked for
+    out = re.findall(rb"\x1b\]7501;([^\x1b]*)\x1b\\", raw)
+    return out if why else [re.sub(rb":msg=[A-Za-z0-9+/=]*", b"", x) for x in out]
+def st_why(raw):                               # the last report's msg, decoded
+    m = re.search(rb":msg=([A-Za-z0-9+/=]*)", (st7501(raw, True) or [b""])[-1])
+    return base64.b64decode(m.group(1)).decode("utf-8", "replace") if m else ""
 def st_wait(r, last, secs=20):                # the report is the signal: a loaded box ends the turn late
     end = time.time() + secs
     while time.time() < end and st7501(r.raw)[-1:] != [last]: r.pump(0.2)
@@ -349,6 +354,8 @@ check(st7501(r.raw) == [b"app=hako:state=idle"], "in Rex hako starts idle (%r)" 
 r.send("TOOL please\r"); r.wait_for("Allow?", 20); r.pump(0.4)
 check(st7501(r.raw)[-2:] == [b"app=hako:state=working", b"app=hako:state=blocked:kind=permission"],
       "a turn says working, and the approval says it waits on you (%r)" % st7501(r.raw)[-2:])
+check(st_why(r.raw).startswith("allow ") and st_why(r.raw).endswith("?"),
+      "the approval says what it asks, in msg (%r)" % st_why(r.raw))
 r.send("\r"); r.wait_for("Done. The directory", 30); st_wait(r, b"app=hako:state=done")
 check(st7501(r.raw)[-2:] == [b"app=hako:state=working", b"app=hako:state=done"],
       "after the approval it is working again, then done (%r)" % st7501(r.raw)[-2:])
@@ -358,7 +365,7 @@ asked = []
 for _ in range(3):
     m = len(r.raw)
     r.send("ASK me\r"); r.wait_for("Which one?", 20); st_wait(r, b"app=hako:state=blocked:kind=question")
-    blocked = st7501(r.raw)[-1:] == [b"app=hako:state=blocked:kind=question"]
+    blocked = st7501(r.raw)[-1:] == [b"app=hako:state=blocked:kind=question"] and "which one?" in st_why(r.raw).lower()
     r.send("\r"); st_wait(r, b"app=hako:state=done")
     asked.append((blocked, st7501(r.raw[m:])[-1:] == [b"app=hako:state=done"]))
 check(all(a for a, _ in asked), "a question from the model says it waits on you (%r)" % asked)
@@ -723,6 +730,28 @@ turn_saw(r, "GPTDELEGATE", "CAME BACK", 40)
 obs = re.findall(r'<observation tool=\\"delegate\\">(.*?)</observation>', open(GLOG, errors="replace").read())
 check(obs and "stopped mid-task" in obs[-1] and "<tool" not in obs[-1],
       "a subagent that ends on a call that never ran says so, not its raw call", r)
+# ChatGPT's own function calls (12-03, the user running gpt: "it can't do a task
+# without stopping"). The calls went as text, and GPT, trained to say what it does
+# next and then call, ended the reply after the saying: one step per "continue".
+open(os.path.join(PROJ, "fn.txt"), "w").write("FNCONTENT\n")
+turn_saw(r, "GPTFN", "FN DONE")
+check(any("FN DONE FNCONTENT" in l for l in r.all_lines()),
+      "a ChatGPT task runs its function calls to the end, no stop between steps", r)
+check(any("Checking the folder" in l for l in r.all_lines()), "and the line before each call is shown", r)
+fnreqs = [q["body"] for q in map(json.loads, open(GLOG)) if q["body"]
+          and any("GPTFN" in str(i.get("content", "")) for i in q["body"].get("input", []))]
+t0 = (fnreqs[0].get("tools") or [{}])[0] if fnreqs else {}
+check(t0.get("type") == "function" and t0.get("name") and "function" not in t0 and fnreqs[0].get("tool_choice") == "auto",
+      "the tools go in the Responses API's own shape")
+check(fnreqs and "<tool name=" not in fnreqs[0].get("instructions", ""), "and the prompt no longer asks for calls as text")
+inp = fnreqs[-1].get("input", []) if fnreqs else []
+fc = [i for i in inp if i.get("type") == "function_call"]
+fo = [i for i in inp if i.get("type") == "function_call_output"]
+check(len(fc) == 2 and [i["call_id"] for i in fc] == [i["call_id"] for i in fo] and fc[1].get("name") == "read_file"
+      and json.loads(fc[1].get("arguments", "{}")).get("path") == "fn.txt" and "fn.txt" in fo[0].get("output", ""),
+      "each call and its answer go back as paired items, arguments intact")
+check(any(i.get("role") == "assistant" and i.get("content") == "Checking the folder." for i in inp),
+      "with the words that came before the call")
 r.send("GPTLIMIT\r"); r.wait_for("usage limit", 20); settle(r)
 check(any("The usage limit has been reached (resets in 3h 12m)" in l for l in r.all_lines()), "a usage limit says when it resets", r)
 r.send(":models refresh\r"); r.wait_for("gpt-fake-mini", 10); settle(r)
