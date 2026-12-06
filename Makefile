@@ -81,7 +81,7 @@ ifeq ($(PLATFORM),macos)
     endif
 endif
 
-.PHONY: test-relay all hakm clean asan icons install uninstall sign win-check wasm-check themes-check test test-tty test-serve fuzz
+.PHONY: test-relay all hakm clean asan icons install uninstall sign win-check wasm-check themes-check test test-tty test-serve fuzz test-san
 # make deletes a target when its recipe is interrupted — which, with signing in
 # the recipe, meant Ctrl-C (or a hung codesign) destroyed a perfectly good binary.
 .PRECIOUS: $(BIN)
@@ -321,6 +321,13 @@ wasm-check:
 
 test-serve: hako
 	HAKO_BIN="$(CURDIR)/hako" sh tools/serve-test.sh
+
+# The unit tests under ASan + UBSan, nothing recovered: an overflow, a use after
+# free or a signed overflow fails the run, where plain `make test` reads on.
+test-san: tools/tests.c $(SRC)
+	$(CC) -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1 \
+	  -Wall -Wextra -DHAKO_RELAY -Dmain=hako_cli_main -I. tools/tests.c -o $(TMP)/hako_tests_san $(LDLIBS)
+	@ASAN_OPTIONS=detect_leaks=0 $(TMP)/hako_tests_san
 
 # Mutation fuzz of the model-output parsers under ASan+UBSan. FUZZ_ITERS / FUZZ_SEED.
 fuzz: tools/fuzz.c $(SRC)

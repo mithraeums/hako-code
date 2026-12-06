@@ -3,6 +3,35 @@
 All notable changes to hako-code. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project follows semver (`v0.1.x` is pre-1.0; expect breaking changes between minor versions).
 
+## [v0.4.7] - 2026-12-06
+
+### added
+- a reply says which provider and model wrote it, in its event and in the chat's log, so a page drawing it later (a reload, a chat opened from the list) shows the logo and name it had then, not the provider on now
+- `--serve`: every folder's chats at `/api/sessions?all=1`, each folder by its own path, and `/api/open` opens a folder in one of its chats (studio's view all, every folder)
+- the browser build runs a local model when its host holds the engine: a local turn goes to `hakm://serve/<model>` through the page's http in the frames `hakm --serve` reads, and a host that links the engine in answers with its reply; switching to the provider takes the model the host names, and `:pull` and `:models` ask the host too (a name, or a Hugging Face link to an .mlf2). A plain browser tab says no local engine answered
+
+### changed
+- a model in the cloud gets up to 100 tool rounds a turn before hako stops to ask for continue (a local model keeps 25, as it can loop); a call repeated with nothing changed still stops the turn at once. `HAKO_MAX_ITERS` sets it, up to 500
+- Claude and GPT-5 replies may run longer (32000 tokens, 16000 for Claude without a stream), so a big file goes in one write instead of being split over rounds
+- a plan's fullest window is said as it passes 80 and then 90 percent, with when it resets, and a rate limit says when it lifts
+- each message hako sends a page says when it was said, so studio can mark a long gap with the time
+- Rex, and any terminal that reads OSC 7501: hako says why it waits (the approval or the question it asks), and a turn that failed shows as failed, with its error, instead of done
+
+### fixed
+- a local model with a big system prompt in a small window (hako-sho on a phone) folded the chat into a summary on every turn, and a fold makes the engine read the chat again from there: 70 to 90 seconds a turn instead of about 10. After a fold, the next waits until the chat has grown 10 points of the window
+- `:remote on`: a request a phone asks again after its connection dropped (studio v0.2.5 does) runs once, so a message or an approval never goes in twice
+- a local model stopped answering after a few hundred turns in one session: hako never read what the engine writes to its error output (a line a turn), the pipe filled, and the engine waited on it while hako waited on the engine. It is read every turn now, and an engine that fails shows its last lines, not its first
+- a file written whole (write_file on your files, hako's own state and settings) went straight over the old one, so a full disk or a kill in the middle left it cut short. The new bytes go to a temp file beside it, which replaces the old one only once all of it is down; a link stays a link and the file keeps its mode. A chat row cut short by a full disk is taken back, so the next row does not land on its half
+- reopening a chat two hakos shared could crash hako when the other hako's reply ended in a bare `- ` or `#` (it read past the end of the text)
+- the command menu's redraw check overflowed on longer words (undefined behavior in C)
+- studio on a computer, and a phone in a code session, came up empty over the chat hako had picked back up when it started or opened a folder, while the model went on in it; hako now marks where that chat's lines belong and the page draws them there
+- a phone in a code session that reconnected after opening a chat from the list (back from sleep, say) showed only what came after; a chat opened with `:resume` is marked too, and what a page replays when it connects again starts there (and starts empty after `:session new`)
+- two chats begun in the same second got one id where the process id never changes (the browser build, so studio and the app): a new chat came back as the one open. The id's random half comes from the system now
+- a model a sign-in will not serve to hako (Opus 5.5 on a Claude sign-in, which Anthropic keeps to its own Claude Code) showed the provider's raw error and stayed on every list; hako now says so plainly, names the way that works (an API key, or another model), and leaves that model off that sign-in's lists for a few days before asking again. API keys are untouched
+- Claude sign-in: a code from an earlier sign-in link (signing in again, or the link opened on another device from a clipboard that had not caught up) was refused with "Code challenge failed"; it goes with its own link's check now, so the code from any of them works
+- ChatGPT sign-in: a call GPT wrote as text and closed with `<|tool|>` showed as words and did not run; it runs now
+- ChatGPT sign-in: GPT stopped after every step ("now I'll run the tests", then nothing until you said continue), and a reply was cut off at its first tool call. hako gave it tools as text, and GPT, which says what it does next and then calls, ended the reply after the saying. It gets the Responses API's own function calls now, as in OpenAI's Codex: hako runs each call and sends the result back, so a task runs to the end. `:toolmode prose` still gives the text form
+
 ## [v0.4.6] - 2026-12-03
 
 ### added

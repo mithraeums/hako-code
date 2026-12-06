@@ -12,8 +12,13 @@
  * and it is meant to be run on every target — including iSh, where the agent
  * has to survive an emulated 32-bit i386 userland.
  */
+#define HAKO_UNIT 1     /* helpers only another build calls (hkHakmReply: wasm) */
 #include "hako.c"
 #undef main
+#ifndef _WIN32
+#include <sys/resource.h>
+#include <sys/mman.h>
+#endif
 
 static int fails = 0;
 static void ck(int cond, const char *what) {
@@ -324,8 +329,27 @@ static void pipe_tests(void) {
 	ck(fd.message_count == 4 && strstr(fd.messages[3].content, "\"tool_call_id\":\"call_2\""), "and its result answers that id");
 	ck(fd.message_count == 4 && strstr(fd.messages[2].content, "BETA"), "the call with broken arguments still ran (read what it could)");
 	E.ai_provider_type = AI_PROVIDER_OPENAI;
-	char *wire = aiBuildMessagesJson(&fd);
+	char *wire = aiBuildMessagesJson(&fd, 0);
 	ck(wire && hkJsonSkip(wire, 0) && !*hkJsonSkip(wire, 0), "the request built from them is valid JSON");
+	free(wire);
+	/* the same turn for ChatGPT's Responses API (12-03: GPT stopped after every
+	   step while its tools went as text): a function_call per call, each answered
+	   by a function_call_output with its call_id, the arguments as they came */
+	aiPushMessageBody(&fd, "assistant", "\"content\":\"Reading it now.\",\"tool_calls\":[{\"id\":\"c9\","
+		"\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a\\\\\\\"b\\\"}\"}}]");
+	aiPushMessageBody(&fd, "tool", "\"tool_call_id\":\"c9\",\"content\":\"line1\\nline2\"");
+	wire = aiBuildMessagesJson(&fd, 1);
+	ck(wire && hkJsonSkip(wire, 0) && !*hkJsonSkip(wire, 0), "the Responses input built from them is valid JSON");
+	cknot(wire, "\"tool_calls\"", "no chat-completions tool_calls in the Responses input");
+	cknot(wire, "\"role\":\"tool\"", "and no tool role");
+	ckstr(wire, "{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"read_file\",\"arguments\":\"{}\"}",
+	      "a call goes as a function_call item");
+	ckstr(wire, "{\"type\":\"function_call_output\",\"call_id\":\"call_2\",\"output\":\"",
+	      "its result as a function_call_output with the same id");
+	ckstr(wire, "{\"role\":\"assistant\",\"content\":\"Reading it now.\"},{\"type\":\"function_call\",\"call_id\":\"c9\"",
+	      "the words before a call come first, then the call");
+	ckstr(wire, "\"arguments\":\"{\\\"path\\\":\\\"a\\\\\\\"b\\\"}\"", "arguments with a quote and a backslash pass untouched");
+	ckstr(wire, "\"output\":\"line1\\nline2\"}", "and a result's newline stays escaped");
 	free(wire);
 	E.ai_provider_type = AI_PROVIDER_NONE;
 	for (int i = 0; i < fd.message_count; i++) { free(fd.messages[i].role); free(fd.messages[i].content); }
@@ -352,8 +376,22 @@ static void pipe_tests(void) {
 		io_restore();
 		E.pipe_mode = 0;
 		char *o = hkReadFileAll(outp, 10000);
-		ckstr(o, "{\"type\":\"message\",\"role\":\"ai\",\"by\":\"sho2\",\"text\":\"hello\"}", "a reply names the hako that gave it");
-		ckstr(o, "{\"type\":\"message\",\"role\":\"user\",\"text\":\"hi\"}", "a line typed here does not");
+		ckstr(o, "{\"type\":\"message\",\"role\":\"ai\",\"by\":\"sho2\",\"text\":\"hello\",", "a reply names the hako that gave it");
+		ckstr(o, "{\"type\":\"message\",\"role\":\"user\",\"text\":\"hi\",", "a line typed here does not");
+		ckstr(o, "\"text\":\"hi\",\"at\":1", "and each says when it was said (12-06: a page marks a long gap)");
+		free(o);
+		/* and which provider and model wrote it (12-04: drawn later, a reply wore the one on now) */
+		int pt = E.ai_provider_type; char *pm = E.ai_model;
+		E.ai_provider_type = AI_PROVIDER_MITHRAEUM; E.ai_model = "hako-sho";
+		E.pipe_mode = 1;
+		io_redirect("/dev/null", outp);
+		clPipeEmitMsg("ai", "tagged");
+		io_restore();
+		E.pipe_mode = 0;
+		E.ai_provider_type = pt; E.ai_model = pm;
+		o = hkReadFileAll(outp, 10000);
+		ckstr(o, "{\"type\":\"message\",\"role\":\"ai\",\"by\":\"sho2\",\"provider\":\"mithraeum\",\"model\":\"hako-sho\",\"text\":\"tagged\",",
+		      "a reply says the provider and model that wrote it");
 		free(o);
 		memcpy(hk_agent_name, was, sizeof was);
 #if HK_ATTACH
@@ -565,6 +603,38 @@ static void stream_pipe_tests(void) {
 	/* 11-19: a local model's "<to" showed on the page as reply text before its tool call did */
 	ck(hkTagSafe("ok <to", 6) == 3 && hkTagSafe("<", 1) == 0 && hkTagSafe("a<b", 3) == 3 && hkTagSafe("x < 3", 5) == 5
 	   && hkTagSafe("plain", 5) == 5 && hkTagSafe("<observ", 7) == 0, "stream: the start of a tool tag is held back, any other < shows");
+	/* the browser build's local turn, answered by the host app's engine (iOS links
+	   it in) with the pipe's own R or E frame */
+	{
+		char *eng = NULL, *r = hkHakmReply("R5\nhello", &eng);
+		ck(r && !strcmp(r, "hello") && !eng, "host engine: an R frame is the reply");
+		free(r);
+		r = hkHakmReply("R3\nhello", &eng);
+		ck(r && !strcmp(r, "hel") && !eng, "host engine: the reply stops at R's length");
+		free(r);
+		r = hkHakmReply("R9\nhi", &eng);
+		ck(r && !strcmp(r, "hi") && !eng, "host engine: a short body is what came, not a crash");
+		free(r);
+		r = hkHakmReply("\n\n\nR2\nok", &eng);
+		ck(r && !strcmp(r, "ok") && !eng, "host engine: newlines that kept a slow turn alive come before the frame");
+		free(r);
+		r = hkHakmReply("R0\n", &eng);
+		ck(r && !*r && !eng, "host engine: an empty reply is still a reply");
+		free(r);
+		r = hkHakmReply("E39\nconversation exceeds the context window", &eng);
+		ck(!r && eng && !strcmp(eng, "Error: hakm: conversation exceeds the context window"),
+		   "host engine: an E frame reads as the engine's error, so the trim retry still sees it");
+		free(eng); eng = NULL;
+		r = hkHakmReply("{\"error\":{\"message\":\"Load failed\"}}", &eng);
+		ck(!r && eng && strstr(eng, "no local engine answered"), "host engine: none to answer (a plain browser) says so");
+		free(eng); eng = NULL;
+		r = hkHakmReply(NULL, &eng);
+		ck(!r && eng && strstr(eng, "no local engine answered"), "host engine: no reply at all says so too");
+		free(eng); eng = NULL;
+		r = hkHakmReply("X5\nhello", &eng);
+		ck(!r && eng, "host engine: a frame of another kind is no answer");
+		free(eng);
+	}
 	/* 11-20: :remote on went off after two hours with no request, and the user checks in later than that */
 	{
 		char *was = getenv("HAKO_REMOTE_IDLE") ? strdup(getenv("HAKO_REMOTE_IDLE")) : NULL;
@@ -891,6 +961,276 @@ static void long_session_tests(void) {
 	ck(hkMithraeumTrimOldest(&g) > 0, "the engine's retry drops messages");
 	ckstr(g.messages[0].content, "the goal", "and keeps the goal");
 	long_msg_free(&g);
+}
+
+/* 12-04, the phone: a system prompt half of a small window, and every turn refolded
+   (a fold left the chat a few points under the line, the next turn crossed it). A fold
+   rewrites the chat's start, which a local engine reads again: 70-90 s a turn. */
+/* 12-04 (the user): a reply drawn later (a reload, the list) wore the provider on now,
+   not the one that wrote it. Each reply says its own, in its event and its log row. */
+static void reply_tag_tests(void) {
+	int pt = E.ai_provider_type; char *pm = E.ai_model;
+	E.ai_provider_type = AI_PROVIDER_MITHRAEUM; E.ai_model = "hako-sho";
+	char t[160];
+	hkReplyTag(t, sizeof t);
+	ck(strstr(t, "\"provider\":\"mithraeum\"") && strstr(t, "\"model\":\"hako-sho\""), "reply tag: the provider and model that wrote it");
+	E.ai_model = "evil\"model\\x";
+	hkReplyTag(t, sizeof t);
+	ck(strstr(t, "\"model\":\"evilmodelx\"") != NULL, "reply tag: nothing that would need escaping gets in");
+	E.ai_provider_type = pt; E.ai_model = pm;
+}
+
+/* --- a whole-file write lands whole: a full disk leaves the old file, not half a new one --- */
+static void replace_tests(void) {
+#ifndef _WIN32
+	char tmpl[] = "/tmp/hakorepXXXXXX";
+	char *dir = mkdtemp(tmpl);
+	if (!dir) { ck(0, "replace: mkdtemp"); return; }
+	char f[PATH_MAX], via[PATH_MAX], cmd[PATH_MAX + 16];
+	snprintf(f, sizeof f, "%s/keep.c", dir);
+	ck(hk_fs_write(f, "int old;\n", 9, 0) == 0, "replace: first write");
+	/* a file size cap stands in for a full disk: write() stops part way */
+	size_t big = 256 * 1024;
+	char *body = malloc(big);
+	if (body) memset(body, 'x', big);
+	struct rlimit was, cap;
+	getrlimit(RLIMIT_FSIZE, &was);
+	cap = was;
+	cap.rlim_cur = 64 * 1024;
+	void (*old)(int) = signal(SIGXFSZ, SIG_IGN);
+	setrlimit(RLIMIT_FSIZE, &cap);
+	int r = body ? hk_fs_write(f, body, big, 0) : -1;
+	char lg[PATH_MAX];
+	snprintf(lg, sizeof lg, "%s/log.jsonl", dir);
+	hk_fs_write(lg, "a\n", 2, 1);
+	int ra = body ? hk_fs_write(lg, body, big, 1) : -1;
+	setrlimit(RLIMIT_FSIZE, &was);
+	signal(SIGXFSZ, old);
+	ck(r != 0, "replace: a write that cannot land says so");
+	long n = 0;
+	char *got = hk_fs_read(f, 0, &n);
+	ck(got && n == 9 && !memcmp(got, "int old;\n", 9), "replace: a failed write leaves the old file whole");
+	free(got);
+	ck(ra != 0, "replace: an append that cannot land says so");
+	hk_fs_write(lg, "b\n", 2, 1);
+	got = hk_fs_read(lg, 0, &n);
+	ck(got && n == 4 && !memcmp(got, "a\nb\n", 4), "replace: a cut append leaves no half row for the next");
+	free(got);
+	unlink(lg);
+	int entries = 0;
+	DIR *d = opendir(dir);
+	for (struct dirent *e; d && (e = readdir(d)) != NULL; )
+		if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) entries++;
+	if (d) closedir(d);
+	ck(entries == 1, "replace: no temp file left behind");
+	struct stat st;
+	chmod(f, 0755);
+	ck(hk_fs_write(f, "#!/bin/sh\n", 10, 0) == 0 && stat(f, &st) == 0 && (st.st_mode & 0777) == 0755,
+	   "replace: the file keeps its mode");
+	snprintf(via, sizeof via, "%s/via", dir);
+	ck(symlink(f, via) == 0, "replace: symlink");
+	ck(hk_fs_write(via, "new\n", 4, 0) == 0, "replace: write through a symlink");
+	ck(lstat(via, &st) == 0 && S_ISLNK(st.st_mode), "replace: a symlink stays a symlink");
+	got = hk_fs_read(f, 0, &n);
+	ck(got && n == 4 && !memcmp(got, "new\n", 4), "replace: the link's target gets the bytes");
+	free(got);
+	free(body);
+	snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);
+	if (system(cmd)) {}
+#endif
+}
+
+#ifndef _WIN32
+/* s copied so its terminator is the last byte before an unmapped page: a parser
+   that reads past the end faults here, where without ASan it would read on quietly */
+static const char *guarded(const char *s) {
+	static char *map;
+	static size_t pg;
+	if (!map) {
+		pg = (size_t)sysconf(_SC_PAGESIZE);
+		char *m = mmap(NULL, pg * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+		if (m == MAP_FAILED || mprotect(m + pg, pg, PROT_NONE) != 0) return s;
+		map = m;
+	}
+	size_t n = strlen(s) + 1;
+	if (n > pg) return s;
+	return memcpy(map + pg - n, s, n);
+}
+#else
+static const char *guarded(const char *s) { return s; }
+#endif
+
+/* --- inputs the fuzzer found (tools/fuzz.c), each at the very end of its buffer --- */
+static void fuzz_found_tests(void) {
+	/* 12-05: another hako's reply ending in "- " or "#" (a shared chat reloading) went
+	   past the end of the text and wrote past the end of its copy */
+	char *r = hkPlainShown(guarded("done:\n- "));
+	ck(r && !strcmp(r, "done:\n\xC2\xB7 "), "plain shown: a bullet with nothing after it");
+	free(r);
+	r = hkPlainShown(guarded("a\n#"));
+	ck(r && !strcmp(r, "a\n"), "plain shown: a heading mark closing the text");
+	free(r);
+	r = hkPlainShown(guarded("## "));
+	ck(r && !*r, "plain shown: only a heading mark");
+	free(r);
+}
+
+/* --- what the sanitizers found (make test-san: ASan + UBSan, no recovery) --- */
+static void sanitizer_found_tests(void) {
+	/* 12-05: the command menu's repaint signature overflowed a signed long on a word of
+	   eight letters (undefined behavior); only the UBSan build shows it */
+	int was_live = cl_menu_live, was_hidden = cl_menu_hidden;
+	cl_menu_live = 1; cl_menu_hidden = 0;
+	long a = clMenuCompute(":sessions", 9), b = clMenuCompute(":sessions", 9);
+	ck(a > 0 && a == b, "menu signature: a long word, positive and the same twice");
+	cl_menu_live = was_live; cl_menu_hidden = was_hidden;
+	cl_menu_n = 0;
+}
+
+/* 12-05: a chat's id was the clock's second and rand() seeded from the clock and the
+   pid, so two chats begun in one second had one id wherever the pid never changes (the
+   browser build: always the same): studio's new chat came back as the open one */
+static void session_id_tests(void) {
+	char *was = E.session_id ? strdup(E.session_id) : NULL;
+	hkGenSessionId();
+	char a[17]; snprintf(a, sizeof a, "%s", E.session_id);
+	hkGenSessionId();
+	ck(strlen(a) >= 9 && strcmp(a, E.session_id) != 0, "session id: two begun in one second differ");
+	ck(strspn(E.session_id, "0123456789abcdef") == strlen(E.session_id), "session id: hex only");
+	free(E.session_id); E.session_id = was;
+}
+
+/* 12-05: signing in to Anthropic from an iPad, a code from an older sign-in link was sent
+   with the newest attempt's PKCE verifier and refused ("Code challenge failed"); the link's
+   state is its own verifier, so the pasted code's #state is the one to send */
+static void oauth_verifier_tests(void) {
+	const char *now = "NOWNOWNOWNOWNOWNOWNOWNOWNOWNOWNOWNOWNOWNOW1";       /* 43, this attempt's */
+	const char *old = "OLD-old_OLD.old~OLDoldOLDoldOLDoldOLDoldOLD2";      /* 44, an earlier link's */
+	ck(hkOAuthVerifierFor(old, now) == old, "oauth: a code from an older link goes with that link's verifier");
+	ck(hkOAuthVerifierFor(now, now) == now, "oauth: this attempt's code with this attempt's");
+	ck(hkOAuthVerifierFor("abc", now) == now, "oauth: a state too short for a verifier leaves this attempt's");
+	ck(hkOAuthVerifierFor("abc/def+ghi=abc/def+ghi=abc/def+ghi=abc/def+", now) == now, "oauth: a state with characters no verifier has leaves this attempt's");
+	ck(hkOAuthVerifierFor(NULL, now) == now, "oauth: no state, this attempt's");
+}
+
+/* 12-05: on a Claude sign-in Anthropic refused Opus 5.5 to hako ("Claude Code 1.0.40 does
+   not support this model"), shown raw, and the model stayed on every list. A sign-in's
+   refusal is said plainly, with the way out, and the model leaves that sign-in's lists
+   for a few days; an API key keeps it, as do older notes */
+static void model_limit_tests(void) {
+	char tmpl[] = "/tmp/hakolimXXXXXX";
+	char *dir = mkdtemp(tmpl);
+	if (!dir) { printf("FAIL limits mkdtemp\n"); fails++; return; }
+	char *keep = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
+	setenv("HOME", dir, 1);
+	char *was_p = E.ai_oauth_provider, *was_m = E.ai_model;
+	E.ai_oauth_provider = "anthropic"; E.ai_model = "claude-opus-5-5";
+	aiData d;
+	memset(&d, 0, sizeof(d));
+	pthread_mutex_init(&d.lock, NULL);
+	static char *hl[AI_HISTORY_MAX]; static unsigned char hr[AI_HISTORY_MAX];
+	d.history = hl; d.history_role = hr;
+	hkReportEmpty(&d, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Claude Code 1.0.40 does not support this model; version 2.1.280 or newer is required.\"}}", "reply");
+	ck(strstr(hk_last_error, "not open to a Claude sign-in") && strstr(hk_last_error, ":login anthropic-api"),
+	   "model limits: a sign-in's refusal is said plainly, with the API key way out");
+	ck(hkModelLimited("claude-opus-5-5") && !hkModelLimited("claude-opus-5"), "model limits: that model is noted for that sign-in, no other");
+	char list[3][96] = { "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5" };
+	ck(hkModelsDropLimited(list, 3) == 2 && !strcmp(list[0], "claude-opus-5") && !strcmp(list[1], "claude-sonnet-5-5"),
+	   "model limits: the lists leave it out");
+	E.ai_oauth_provider = NULL;
+	ck(!hkModelLimited("claude-opus-5-5"), "model limits: an API key keeps every model");
+	E.ai_oauth_provider = "anthropic";
+	char path[640];
+	hkModelLimitPath(path, sizeof path);
+	char old[200];
+	snprintf(old, sizeof old, "anthropic\tclaude-opus-5-5\t%ld\n", hk_time_unix() - 4 * 86400L);
+	hk_fs_write(path, old, strlen(old), 0);
+	ck(!hkModelLimited("claude-opus-5-5"), "model limits: a note days old is let go, so hako asks again");
+	E.ai_oauth_provider = was_p; E.ai_model = was_m;
+	for (int i = 0; i < d.history_count; i++) free(d.history[i]);
+	if (keep) { setenv("HOME", keep, 1); free(keep); } else unsetenv("HOME");
+}
+
+/* 12-06, a real task with Opus on a Claude sign-in from the phone: the turn stopped at 25
+   tool rounds three times; a file was "too large for one write" at 8192 tokens out; the
+   5 hour window went from 71% to "would exceed your account's rate limit" unannounced,
+   and that said only "try again later" */
+static void usage_tests(void) {
+	int was_t = E.ai_provider_type, was_s = E.ai_stream;
+	char *was_p = E.ai_oauth_provider;
+	unsetenv("HAKO_MAX_ITERS");
+	E.ai_provider_type = AI_PROVIDER_MITHRAEUM; ck(hkToolRoundCap() == 25, "tool cap: a local model keeps 25 rounds");
+	E.ai_provider_type = AI_PROVIDER_OLLAMA;    ck(hkToolRoundCap() == 25, "tool cap: ollama keeps 25");
+	E.ai_provider_type = AI_PROVIDER_ANTHROPIC; ck(hkToolRoundCap() == 100, "tool cap: a cloud model gets 100");
+	setenv("HAKO_MAX_ITERS", "300", 1); ck(hkToolRoundCap() == 300, "tool cap: HAKO_MAX_ITERS up to 500");
+	setenv("HAKO_MAX_ITERS", "0", 1);   ck(hkToolRoundCap() == 100, "tool cap: a bad HAKO_MAX_ITERS leaves the default");
+	unsetenv("HAKO_MAX_ITERS");
+	E.ai_oauth_provider = "anthropic";
+	ck(hkOutputCap(AI_PROVIDER_ANTHROPIC, "claude-opus-5") == 32000, "output: Opus streamed on a sign-in, 32000");
+	E.ai_oauth_provider = NULL; E.ai_stream = 0;
+	ck(hkOutputCap(AI_PROVIDER_ANTHROPIC, "claude-sonnet-5-5") == 16000, "output: Claude whole (no stream), 16000");
+	ck(hkOutputCap(AI_PROVIDER_ANTHROPIC, "claude-3-5-sonnet-latest") == 4096, "output: an old Claude keeps the old size");
+	ck(hkOutputCap(AI_PROVIDER_OPENAI, "gpt-5.5") == 32000, "output: GPT-5, 32000");
+	ck(hkOutputCap(AI_PROVIDER_OPENAI, "llama-3.3-70b-versatile") == 4096, "output: another host's model keeps 4096");
+	E.ai_provider_type = was_t; E.ai_stream = was_s; E.ai_oauth_provider = was_p;
+
+	aiData d;
+	memset(&d, 0, sizeof(d));
+	pthread_mutex_init(&d.lock, NULL);
+	static char *hl[AI_HISTORY_MAX]; static unsigned char hr[AI_HISTORY_MAX];
+	d.history = hl; d.history_role = hr;
+	int was_n = hk_lim_n;
+	hkLim was0 = hk_lim[0];
+	long now = hk_time_unix();
+	hk_lim_n = 1; snprintf(hk_lim[0].name, sizeof hk_lim[0].name, "5h"); hk_lim[0].pct = 85; hk_lim[0].reset = now + 7200;
+	hk_lim_warned_reset = -1; hk_lim_warned_at = 0;
+	hkLimitsWarn(&d);
+	ck(d.history_count == 1 && strstr(d.history[0], "5h 85% used, resets in"), "limits: 80 percent is said, with when it resets");
+	hkLimitsWarn(&d);
+	ck(d.history_count == 1, "limits: and once");
+	hk_lim[0].pct = 92; hkLimitsWarn(&d);
+	ck(d.history_count == 2 && strstr(d.history[1], "92% used"), "limits: 90 percent is said again");
+	hk_lim[0].pct = 85; hk_lim[0].reset = now + 7200 + 5 * 3600; hkLimitsWarn(&d);
+	ck(d.history_count == 3, "limits: a window started over warns anew");
+	hk_lim[0].pct = 100; hk_lim[0].reset = now + 7200;
+	hkReportEmpty(&d, "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"This request would exceed your account's rate limit. Please try again later.\"}}", "reply");
+	ck(strstr(hk_last_error, "rate limit") && strstr(hk_last_error, "resets in 2h"), "limits: a rate limit says when it lifts");
+	hk_lim_n = was_n; hk_lim[0] = was0;
+	for (int i = 0; i < d.history_count; i++) free(d.history[i]);
+}
+
+static void refold_tests(void) {
+	long was = E.ai_context_window;
+	E.ai_context_window = 2000;                       /* tokens */
+	aiData h;
+	memset(&h, 0, sizeof(h));
+	pthread_mutex_init(&h.lock, NULL);
+	static char *hl[AI_HISTORY_MAX]; static unsigned char hr[AI_HISTORY_MAX];
+	h.history = hl; h.history_role = hr;              /* a fold says so in the chat */
+	char *sys = malloc(4001);
+	memset(sys, 's', 4000); sys[4000] = '\0';         /* 1000 tokens: half the window, as on the phone */
+	h.system_prompt = sys;
+	char big[401], small[41];
+	memset(big, 'b', 400); big[400] = '\0';           /* a tool's output: what a fold is for */
+	memset(small, 'a', 40); small[40] = '\0';         /* a short exchange: 28 tokens, under 2 points */
+	aiPushMessage(&h, "user", "the goal");
+	for (int i = 0; i < 3; i++) { aiPushMessage(&h, "user", small); aiPushMessage(&h, "assistant", big); }
+	while (hkContextPercent(&h) < HK_CTX_TRIGGER) { aiPushMessage(&h, "user", small); aiPushMessage(&h, "assistant", small); }
+	ck(hkShouldFold(&h), "refold: at the line, it folds");
+	int first = hkAutoFold(&h), after = hkContextPercent(&h);
+	ck(first > 0 && after < HK_CTX_TRIGGER, "refold: the first fold goes under the line");
+	while (hkContextPercent(&h) < HK_CTX_TRIGGER || h.message_count <= h.compact_floor) {
+		aiPushMessage(&h, "user", small); aiPushMessage(&h, "assistant", small);
+	}
+	ck(hkContextPercent(&h) < after + HK_CTX_REFOLD && hkAutoFold(&h) == 0,
+	   "refold: past the line again a few short turns later, it does not fold yet");
+	for (int i = 0; i < 4; i++) { aiPushMessage(&h, "user", small); aiPushMessage(&h, "assistant", big); }
+	ck(hkContextPercent(&h) >= after + HK_CTX_REFOLD && hkAutoFold(&h) > 0, "refold: once the chat has grown enough since, it folds again");
+	aiFreeMessages(&h);
+	ck(h.compact_pct == 0 && h.compact_floor == 0, "refold: a new chat starts with no fold behind it");
+	for (int i = 0; i < h.history_count; i++) free(hl[i]);
+	free(h.system_prompt);
+	E.ai_context_window = was;
 }
 
 /* --- context accounting and compaction --- */
@@ -2064,13 +2404,33 @@ static void status_tests(void) {
 	ck(!hkStatusWanted(NULL, "iTerm.app", "xterm-256color") && !hkStatusWanted(NULL, NULL, NULL),
 	   "status: other terminals are not (an unknown OSC can show as junk)");
 	ck(!hkStatusWanted("0", "rex", NULL) && hkStatusWanted("1", "tmux", "screen"), "status: HAKO_STATUS forces it off or on");
-	char s[96];
-	hkStatusSeq(s, sizeof s, "working", NULL);
+	char s[512];
+	hkStatusSeq(s, sizeof s, "working", NULL, NULL);
 	ck(strcmp(s, "\x1b]7501;app=hako:state=working\x1b\\") == 0, "status: working is an OSC 7501 report as hako");
-	hkStatusSeq(s, sizeof s, "blocked", "permission");
+	hkStatusSeq(s, sizeof s, "blocked", "permission", NULL);
 	ck(strcmp(s, "\x1b]7501;app=hako:state=blocked:kind=permission\x1b\\") == 0, "status: an approval says blocked on permission");
-	hkStatusSeq(s, sizeof s, "clear", NULL);
+	hkStatusSeq(s, sizeof s, "clear", NULL, NULL);
 	ck(strcmp(s, "\x1b]7501;state=clear\x1b\\") == 0, "status: exit clears it");
+	/* 12-05: msg says why (the spec's base64 line), so the pane shows what it waits on */
+	hkStatusSeq(s, sizeof s, "blocked", "permission", "allow run_shell ls?");
+	ck(strcmp(s, "\x1b]7501;app=hako:state=blocked:kind=permission:msg=YWxsb3cgcnVuX3NoZWxsIGxzPw==\x1b\\") == 0,
+	   "status: an approval says what it asks (msg, base64)");
+	/* a control character anywhere drops the whole report: newline, tab, ESC, C1 become spaces */
+	hkStatusSeq(s, sizeof s, "error", NULL, "a\nb\tc\x1b\xC2\x85" "d\n");
+	ck(strcmp(s, "\x1b]7501;app=hako:state=error:msg=YSBiIGMgIGQ=\x1b\\") == 0, "status: no control characters in msg");
+	char longmsg[400];
+	memset(longmsg, 'x', sizeof longmsg);
+	memcpy(longmsg + HK_STATUS_MSG - 1, "\xE7\xAE\xB1", 3);    /* a character across the cut */
+	longmsg[sizeof longmsg - 1] = '\0';
+	int n = hkStatusSeq(s, sizeof s, "error", NULL, longmsg);
+	const char *m = strstr(s, ":msg=");
+	size_t dl = 0;
+	char *e = m ? strndup(m + 5, strcspn(m + 5, "\x1b")) : NULL;
+	unsigned char *d = e ? clB64Decode(e, &dl) : NULL;
+	ck(n > 0 && n < (int)sizeof s && d && dl == HK_STATUS_MSG - 1, "status: a long msg is cut, at a character's start");
+	free(e); free(d);
+	hkStatusSeq(s, sizeof s, "done", NULL, "");
+	ck(strcmp(s, "\x1b]7501;app=hako:state=done\x1b\\") == 0, "status: an empty msg is left out");
 }
 
 static void truncation_notice_tests(void) {
@@ -2452,25 +2812,25 @@ static void image_tests(void) {
 	aiPushMessage(&d, "user", "what is [image #1]?");
 	char *b64 = clB64Encode((const unsigned char *)png, sizeof png - 1);
 	E.ai_provider_type = AI_PROVIDER_ANTHROPIC;
-	char *j = aiBuildMessagesJson(&d);
+	char *j = aiBuildMessagesJson(&d, 0);
 	ckstr(j, "{\"type\":\"text\",\"text\":\"what is [image #1]?\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"", "anthropic gets a base64 image block after the words");
 	ckstr(j, b64, "and the bytes are the image's");
 	free(j);
 	E.ai_provider_type = AI_PROVIDER_OPENAI;
-	j = aiBuildMessagesJson(&d);
+	j = aiBuildMessagesJson(&d, 0);
 	ckstr(j, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,", "openai-compatible gets an image_url data url");
 	free(j);
 	E.ai_oauth_provider = "chatgpt";
-	j = aiBuildMessagesJson(&d);
+	j = aiBuildMessagesJson(&d, 0);
 	ckstr(j, "{\"type\":\"input_text\",\"text\":\"what is [image #1]?\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,", "a ChatGPT sign-in gets input_image");
 	free(j);
 	E.ai_oauth_provider = NULL;
 	E.ai_provider_type = AI_PROVIDER_OLLAMA;
-	j = aiBuildMessagesJson(&d);
+	j = aiBuildMessagesJson(&d, 0);
 	ckstr(j, "\"content\":\"what is [image #1]?\",\"images\":[\"", "ollama gets an images array");
 	free(j);
 	E.ai_provider_type = AI_PROVIDER_MITHRAEUM;
-	j = aiBuildMessagesJson(&d);
+	j = aiBuildMessagesJson(&d, 0);
 	ckstr(j, "\"content\":\"what is [image #1]?\"}", "the local engine gets the words only");
 	cknot(j, b64, "and no image bytes");
 	free(j);
@@ -2478,7 +2838,7 @@ static void image_tests(void) {
 	/* only the newest few ride along on every request */
 	E.ai_provider_type = AI_PROVIDER_ANTHROPIC;
 	for (int i = 0; i < 9; i++) aiPushMessage(&d, "user", "again [image #1]");
-	j = aiBuildMessagesJson(&d);
+	j = aiBuildMessagesJson(&d, 0);
 	ck(count_of(j, "\"type\":\"image\"") == HK_IMAGE_KEEP, "only the newest HK_IMAGE_KEEP images are sent");
 	free(j);
 	free(b64);
@@ -2564,6 +2924,14 @@ static void fit_tests(void) {
 	free(c);
 	c = hkNormalizeToolDialect("<tool name=\"list_dir\">\n{\"path\": \".\"}\n</tool>\n");
 	ck(!c || strstr(strstr(c, "</tool>") + 1, "</tool>") == NULL, "a closed call is not closed twice");
+	free(c);
+	c = hkNormalizeToolDialect("I'll read it. <tool name=\"read_file\">{\"path\":\"a.py\"}<|tool|>");
+	ck(c && !strstr(c, "<|tool|>") && strstr(c, "<tool name=\"read_file\">{\"path\":\"a.py\"}</tool>")
+	   && !strstr(strstr(c, "</tool>") + 1, "</tool>"), "a call GPT closed with <|tool|> is closed with </tool>, once");
+	ck(c && hkHasToolBlock(c), "and runs as a tool call");
+	free(c);
+	c = hkNormalizeToolDialect("<tool name=\"list_dir\">{\"path\":\".\"}<|/tool|>");
+	ck(c && strstr(c, "{\"path\":\".\"}</tool>"), "<|/tool|> too");
 	free(c);
 	c = hkNormalizeToolDialect("I can use <tool name=\"x\"> tags in prose");
 	ck(!c || !strstr(c, "</tool>"), "prose that names the tag without a call is left alone");
@@ -3630,7 +3998,68 @@ static void creds_tests(void) {
 	if (system(cmd)) {}
 }
 
+/* This binary as a stand-in engine (hkHakmEnsure runs `<hakm> <weights> --serve --ctx N`):
+   "ok" to every request, after a 24 KB line on stderr when the weights say "flood". */
+static int fake_hakm(const char *mode) {
+	char line[256];
+	while (fgets(line, sizeof line, stdin)) {
+		int n = atoi(line);
+		for (int i = 0; i < n; i++) {
+			char role[64], lenl[64];
+			if (!fgets(role, sizeof role, stdin) || !fgets(lenl, sizeof lenl, stdin)) return 0;
+			for (long k = atol(lenl); k > 0; k--) if (getchar() == EOF) return 0;
+		}
+		if (!strcmp(mode, "flood")) {
+			static char junk[24 * 1024];
+			memset(junk, 's', sizeof junk - 1);
+			fwrite(junk, 1, sizeof junk - 1, stderr);         /* blocks once its pipe is full */
+			fputc('\n', stderr);
+			fflush(stderr);
+		}
+		printf("R2\nok");
+		fflush(stdout);
+	}
+	return 0;
+}
+
+static const char *self_exe;
+static void on_engine_hang(int sig) {
+	(void)sig;
+	static const char m[] = "FAIL engine: hako hung once the engine's stderr pipe was full\n";
+	if (write(1, m, sizeof m - 1) < 0) {}
+	_exit(1);
+}
+
+/* 12-05 (the engine chat): hako read the engine's stderr only in debug or after a
+   failure, so its stats line a turn filled the pipe and both sides waited for good */
+static void engine_pipe_tests(void) {
+#ifndef _WIN32
+	if (!self_exe) { ck(0, "engine: own path"); return; }
+	const char *self = self_exe;
+	signal(SIGALRM, on_engine_hang);
+	alarm(30);
+	int ok = hkHakmEnsure(self, "flood") == 0;
+	for (int i = 0; ok && i < 5; i++) {
+		static const char req[] = "1 8 0 0\nuser\n2\nhi";
+		char *eng = NULL, *r = hkHakmRoundtrip(req, sizeof req - 1, &eng);
+		ok = r && !strcmp(r, "ok");
+		free(r);
+		free(eng);
+	}
+	alarm(0);
+	signal(SIGALRM, SIG_DFL);
+	ck(ok, "engine: five turns with a 24 KB stderr line each");
+	char said[256];
+	ck(hkHakmErrText(said, sizeof said) && strlen(said) > 200 && strspn(said, "s") == strlen(said),
+	   "engine: the last of what it said is kept for a failure");
+	hkHakmKill();
+#endif
+}
+
 int main(int argc, char **argv) {
+	if (argc > 2 && !strcmp(argv[2], "--serve")) return fake_hakm(argv[1]);
+	static char self_buf[PATH_MAX];                 /* before the tests move to their own folders */
+	if (realpath(argv[0], self_buf)) self_exe = self_buf;
 	if (argc == 5 && !strcmp(argv[1], "relay")) {
 		relay_tests(argv[2], argv[3], argv[4]);
 		printf(fails ? "%d FAILURES\n" : "relay tests passed\n", fails);
@@ -3764,6 +4193,12 @@ int main(int argc, char **argv) {
 	pipe_tests();
 	sse_tests();
 	compact_tests();
+	refold_tests();
+	replace_tests();
+	fuzz_found_tests();
+	engine_pipe_tests();
+	sanitizer_found_tests();
+	reply_tag_tests();
 	long_session_tests();
 	stream_pipe_tests();
 	limits_tests();
@@ -3789,6 +4224,10 @@ int main(int argc, char **argv) {
 	cmd_and_context_tests();
 	env_probe_tests();
 	status_tests();
+	session_id_tests();
+	oauth_verifier_tests();
+	model_limit_tests();
+	usage_tests();
 	truncation_notice_tests();
 	invoke_dialect_tests();
 	sse_longline_tests();

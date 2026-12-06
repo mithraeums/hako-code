@@ -24,7 +24,7 @@
  *   REPL + main
  */
 
-#define HAKO_VERSION "0.4.6"
+#define HAKO_VERSION "0.4.7"
 
 #define HAKO_COPILOT_EDITOR_VER   "vscode/1.95.0"
 #define HAKO_COPILOT_PLUGIN_VER   "copilot-chat/0.22.0"
@@ -360,6 +360,7 @@ typedef struct aiData {
 	long total_cache_write;
 	long total_cache_read;
 	int  compact_floor;   /* do not retry compaction until the history grows past this */
+	int  compact_pct;     /* how full the window was right after the last fold, 0 for none (hkAutoFold) */
 	/* Set when a reply has already been shown token by token, so storing it
 	   does not print the whole answer a second time. */
 	int  suppress_next_echo;
@@ -2992,6 +2993,10 @@ static void hkSessionFresh(aiData *data);
 static void aiClearHistory(aiData *data);
 static int hkHealEndpoint(void);
 static void hkServePush(const char *json);
+static void hkServeRingReset(void);    /* studio's replay starts over (serve; nothing elsewhere) */
+static void clPipeEmitHistory(void);
+static int hkOutputCap(int type, const char *model);
+static int hkAnthropicStreams(void);
 static int hkServeAnswer(char *out, size_t cap);
 static int hkServeInput(const char *prompt, int hidden, char *out, size_t cap);
 static void clPipeEscape(const char *src, char *dst, int dsz);
@@ -3178,17 +3183,40 @@ static int hkStatusWanted(const char *force, const char *term_program, const cha
 	return term && strncmp(term, "xterm-rex", 9) == 0;      /* rex over ssh */
 }
 
-static int hkStatusSeq(char *out, size_t cap, const char *state, const char *kind) {
+static char *clB64Encode(const unsigned char *in, size_t inlen);
+
+/* msg is one line of why (the approval, the question, the error): base64 of UTF-8
+   with no control characters (C0, DEL, C1), or the terminal drops the whole report.
+   Kept to HK_STATUS_MSG bytes, cut at a character's start. */
+#define HK_STATUS_MSG 160
+static int hkStatusSeq(char *out, size_t cap, const char *state, const char *kind, const char *msg) {
 	if (strcmp(state, "clear") == 0) return snprintf(out, cap, "\x1b]7501;state=clear\x1b\\");
-	return snprintf(out, cap, "\x1b]7501;app=hako:state=%s%s%s\x1b\\",
-	                state, kind ? ":kind=" : "", kind ? kind : "");
+	char line[HK_STATUS_MSG + 1], *b64 = NULL;
+	size_t n = 0;
+	for (const unsigned char *p = (const unsigned char *)(msg ? msg : ""); *p; ) {
+		size_t L = *p >= 0xF8 ? 1 : *p >= 0xF0 ? 4 : *p >= 0xE0 ? 3 : *p >= 0xC0 ? 2 : 1, i = 1;
+		while (i < L && (p[i] & 0xC0) == 0x80) i++;
+		if (i < L) L = 1;                              /* not a whole character: one byte, shown as a space */
+		if (n + L > HK_STATUS_MSG) break;              /* whole characters only */
+		if (L == 1) line[n++] = (*p < 0x20 || *p >= 0x7F) ? ' ' : (char)*p;   /* C0, DEL, a stray byte */
+		else if (*p == 0xC2 && p[1] <= 0x9F) line[n++] = ' ';                  /* C1 */
+		else { memcpy(line + n, p, L); n += L; }
+		p += L;
+	}
+	while (n > 0 && line[n - 1] == ' ') n--;
+	line[n] = '\0';
+	if (n) b64 = clB64Encode((const unsigned char *)line, n);
+	int r = snprintf(out, cap, "\x1b]7501;app=hako:state=%s%s%s%s%s\x1b\\", state, kind ? ":kind=" : "",
+	                 kind ? kind : "", b64 ? ":msg=" : "", b64 ? b64 : "");
+	free(b64);
+	return r;
 }
 
-/* state: idle, working, done, blocked (kind permission or question), clear at exit */
-static void hkStatus(const char *state, const char *kind) {
+/* state: idle, working, done, error, blocked (kind permission or question), clear at exit */
+static void hkStatus(const char *state, const char *kind, const char *msg) {
 	if (!hk_status_on) return;
-	char s[96];
-	int n = hkStatusSeq(s, sizeof s, state, kind);
+	char s[512];
+	int n = hkStatusSeq(s, sizeof s, state, kind, msg);
 	if (n <= 0 || (size_t)n >= sizeof s) return;
 	if (strcmp(state, "clear") == 0) hk_status_on = 0;      /* said once, also from atexit */
 	clTtyLock();
@@ -3288,11 +3316,13 @@ static long clMenuCompute(const char *buf, int len) {
 	cl_menu_n = cl_menu_count < maxr ? cl_menu_count : maxr;
 	if (cl_menu_sel < cl_menu_top) cl_menu_top = cl_menu_sel;
 	if (cl_menu_sel >= cl_menu_top + cl_menu_n) cl_menu_top = cl_menu_sel - cl_menu_n + 1;
-	long sig = 1;
-	for (const char *q = word; *q; q++) sig = sig * 131 + (unsigned char)*q;
-	sig = sig * 1000003L + cl_menu_sel * 4099L + cl_menu_top * 97L + cl_menu_count * 13L + cl_menu_n
-	    + (long)cols * 7919L + (long)rows * 31L;
-	return sig ? sig : 1;
+	unsigned long sig = 1;                           /* unsigned: a long word overflowed a signed one (UB) */
+	for (const char *q = word; *q; q++) sig = sig * 131u + (unsigned char)*q;
+	sig = sig * 1000003UL + (unsigned long)cl_menu_sel * 4099UL + (unsigned long)cl_menu_top * 97UL
+	    + (unsigned long)cl_menu_count * 13UL + (unsigned long)cl_menu_n + (unsigned long)cols * 7919UL
+	    + (unsigned long)rows * 31UL;
+	long out = (long)(sig & (unsigned long)LONG_MAX);
+	return out ? out : 1;
 }
 
 /* One menu row, full width: `:theme  [name]  pick a theme ... settings`. */
@@ -3956,6 +3986,46 @@ static char *hk_fs_read(const char *path, long max_bytes, long *out_len) {
 	return buf;
 }
 
+#ifndef _WIN32
+/* Whole or not at all: the bytes go to a hidden temp file beside the real one (a
+   symlink's target, so the link stays a link) and are renamed over it once all of
+   them are down. Written in place, a full disk or a kill mid-write left the file
+   cut short: a user's source under write_file, or hako's own state. 1 = this file
+   cannot be swapped that way (not a plain file, another owner, a hard link, a
+   folder we cannot write in): the caller writes in place, as before. */
+static int hkFsReplace(const char *path, const char *data, size_t len) {
+	static unsigned seq;
+	char real[PATH_MAX], tmp[PATH_MAX + 48];
+	struct stat st;
+	const char *dest = path;
+	int have = lstat(path, &st) == 0;
+	if (have && S_ISLNK(st.st_mode)) {
+		if (!realpath(path, real) || stat(real, &st) != 0) return 1;
+		dest = real;
+	}
+	if (have && (!S_ISREG(st.st_mode) || st.st_nlink > 1 || st.st_uid != geteuid())) return 1;
+	const char *base = strrchr(dest, '/');
+	int dl = base ? (int)(base - dest) + 1 : 0;
+	int n = snprintf(tmp, sizeof tmp, "%.*s.%s.hako-%ld-%u.tmp", dl, dest, base ? base + 1 : dest,
+	                 (long)getpid(), seq++);
+	if (n < 0 || n >= (int)sizeof tmp) return 1;
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, have ? (st.st_mode & 07777) : 0666);
+	if (fd < 0) return 1;
+	if (have) (void)fchmod(fd, st.st_mode & 07777);       /* the umask trimmed it */
+	size_t off = 0;
+	while (off < len) {
+		ssize_t w = write(fd, data + off, len - off);
+		if (w < 0 && errno == EINTR) continue;
+		if (w <= 0) break;
+		off += (size_t)w;
+	}
+	int ok = off == len && fsync(fd) == 0;
+	ok = close(fd) == 0 && ok;
+	if (!ok || rename(tmp, dest) != 0) { unlink(tmp); return -1; }
+	return 0;
+}
+#endif
+
 static int hk_fs_write(const char *path, const char *data, size_t len, int append) {
 #ifdef LOCK_EX
 	/* An append is one row of a log two hakos may share: it lands whole. */
@@ -3963,20 +4033,29 @@ static int hk_fs_write(const char *path, const char *data, size_t len, int appen
 		int fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0666);
 		if (fd < 0) return -1;
 		flock(fd, LOCK_EX);
+		off_t at = lseek(fd, 0, SEEK_END);
 		size_t off = 0;
 		while (off < len) {
 			ssize_t w = write(fd, data + off, len - off);
 			if (w < 0) { if (errno == EINTR) continue; break; }
 			off += (size_t)w;
 		}
+		/* a row cut short (a full disk) would glue the next row onto its half */
+		if (off != len && at >= 0 && ftruncate(fd, at) != 0) {}
 		close(fd);        /* and the lock with it */
 		return off == len ? 0 : -1;
+	}
+#endif
+#ifndef _WIN32
+	if (!append) {
+		int r = hkFsReplace(path, data, len);
+		if (r <= 0) return r;
 	}
 #endif
 	FILE *fp = fopen(path, append ? "ab" : "wb");
 	if (!fp) return -1;
 	size_t wrote = len ? fwrite(data, 1, len, fp) : 0;
-	fclose(fp);
+	if (fclose(fp) != 0) wrote = (size_t)-1;
 	return wrote == len ? 0 : -1;
 }
 
@@ -4871,6 +4950,26 @@ static void hkLimIn(long reset, char *out, size_t cap) {
 	else if (s >= 3600) snprintf(out, cap, "%ldh %ldm", s / 3600, s % 3600 / 60);
 	else if (s >= 60) snprintf(out, cap, "%ldm", s / 60);
 	else snprintf(out, cap, "%lds", s);
+}
+
+/* The fullest window crossing 80 and then 90 percent, said once each with when it resets,
+   so a long task does not run into the wall unannounced (12-06: Opus on a Claude sign-in
+   went from 71% used to "this request would exceed your account's rate limit" in two
+   turns, and the session sat until morning). A window that started over is new. */
+static long hk_lim_warned_reset = -1;
+static int hk_lim_warned_at = 0;
+static void hkLimitsWarn(aiData *data) {
+	int m = hkLimMain();
+	if (m < 0) return;
+	int p = hkLimPct(m);
+	long r = hk_lim[m].reset;
+	if (hk_lim_warned_reset < 0 || labs(r - hk_lim_warned_reset) > 3600) { hk_lim_warned_reset = r; hk_lim_warned_at = 0; }
+	int level = p >= 90 ? 90 : p >= 80 ? 80 : 0;
+	if (!level || level <= hk_lim_warned_at) return;
+	hk_lim_warned_at = level;
+	char in[32];
+	hkLimIn(r, in, sizeof in);
+	aiSayf(data, "limits: %s %d%% used%s%s", hk_lim[m].name, p, *in ? ", resets in " : "", in);
 }
 
 /* New numbers for the front ends, on their own: a state message would flash Rei's status line each call. */
@@ -7348,11 +7447,22 @@ static void hkLoadSessionFile(const char *path, int allow_session_fields) {
 }
 
 static void hkGenSessionId(void) {
+	char was[17] = "";
+	if (E.session_id) snprintf(was, sizeof was, "%s", E.session_id);
 	free(E.session_id);
 	E.session_id = malloc(17);
 	long now = hk_time_unix();
+	/* the second, then 16 bits from the OS: rand() seeded from the clock and the pid gave
+	   two chats begun in one second one id wherever the pid never changes (the browser
+	   build), and studio's new chat came back as the open one (12-05). Never the id it
+	   replaces. */
 	srand((unsigned)(now ^ getpid()));
-	snprintf(E.session_id, 17, "%lx%04x", now & 0xffffffff, rand() & 0xffff);
+	for (int tries = 0; tries < 8; tries++) {
+		uint8_t r[2];
+		unsigned tail = hkRandomBytes(r, sizeof r) ? (unsigned)(r[0] << 8 | r[1]) : (unsigned)rand() & 0xffff;
+		snprintf(E.session_id, 17, "%lx%04x", now & 0xffffffff, tail);
+		if (strcmp(E.session_id, was)) break;
+	}
 }
 
 static void hkLoadSession(void) {
@@ -7490,6 +7600,7 @@ static char *hkPlainShown(const char *s) {
 			if ((*q == '*' || *q == '-') && q[1] == ' ') { memcpy(w, "\xC2\xB7 ", 3); w += 3; q += 2; }
 			else while (*q == '#') { q++; if (*q == ' ') { q++; break; } }
 			r = q;
+			if (!*r) break;                        /* "- " or "#" closing the text: the copy below went past its end */
 		}
 		if (*r == '`' || (*r == '*' && r[1] == '*')) { r += *r == '*' ? 2 : 1; continue; }
 		if (*r == '\n') bol = r + 1;
@@ -7497,6 +7608,21 @@ static char *hkPlainShown(const char *s) {
 	}
 	*w = '\0';
 	return out;
+}
+
+/* ,"provider":"…","model":"…" for a reply: which provider and model wrote it, so a page
+   drawing it later (a reload, the list) wears its own mark, not the one on now (12-04,
+   the user). Only characters a model id uses, so nothing needs escaping. */
+static void hkReplyTag(char *out, size_t cap) {
+	char m[96];
+	size_t o = 0;
+	for (const char *p = E.ai_model ? E.ai_model : ""; *p && o + 1 < sizeof m; p++)
+		if (isalnum((unsigned char)*p) || strchr("._:/@+-", *p)) m[o++] = *p;
+	m[o] = '\0';
+	const char *pv = hkProviderLabel();
+	out[0] = '\0';
+	if (pv && *pv && strcmp(pv, "none") && !strpbrk(pv, "\"\\")) snprintf(out, cap, ",\"provider\":\"%.32s\"", pv);
+	if (m[0]) snprintf(out + strlen(out), cap - strlen(out), ",\"model\":\"%s\"", m);
 }
 
 /* hop: how many models in a row led to a line one sent another (0 = a person typed it) */
@@ -7512,10 +7638,11 @@ static void hkLogMessageTo(const char *role, const char *content, const char *to
 	size_t lcap = (size_t)cap + 192;
 	char *line = malloc(lcap);
 	if (line) {
-		char who[80] = "";
+		char who[240] = "";
 		if (hk_agent_name[0]) hkCatf(who, 0, sizeof who, ",\"by\":\"%s\"", hk_agent_name);
 		if (to && *to) hkCatf(who, strlen(who), sizeof who, ",\"to\":\"%s\"", to);
 		if (hop > 0) hkCatf(who, strlen(who), sizeof who, ",\"hop\":%d", hop);
+		if (!strcmp(role, "assistant")) { char tag[160]; hkReplyTag(tag, sizeof tag); hkCatf(who, strlen(who), sizeof who, "%s", tag); }
 		int n = snprintf(line, lcap, "{\"ts\":%ld,\"role\":\"%s\"%s,\"content\":\"%s\"}\n",
 		                 hk_time_unix(), role, who, esc);
 		hk_fs_write(path, line, (size_t)n, 1);      /* append */
@@ -8337,7 +8464,7 @@ static int hkBuildPrompt(aiData *data) {
 		tool_prompt = UNTRUSTED_PROMPT;
 	} else if (E.ai_provider_type == AI_PROVIDER_MITHRAEUM)
 		tool_prompt = QWEN_TOOL_PROMPT;
-	else if (E.ai_toolmode == 1 || hkSubProse())
+	else if (E.ai_toolmode == 1 || hkOAuthIs("anthropic"))   /* ChatGPT gets real function calls */
 		tool_prompt = REACT_PROMPT;
 	char *mcp_tools = (E.ai_provider_type == AI_PROVIDER_MITHRAEUM) ? hkMcpLocalToolsPrompt() : NULL;
 	size_t mlen = mcp_tools ? strlen(mcp_tools) : 0;
@@ -8621,9 +8748,12 @@ static void clPipeEmitMsg(const char *role, const char *text) {
 	if (role && (!strcmp(role, "ai") || !strcmp(role, "system"))) hk_turn_spoke = 1;
 	clPipeEscape(text ? text : "", esc, sizeof(esc));
 	/* a reply says which hako gave it, so a page on a chat of several can tell them apart */
-	char by[48] = "";
+	char by[48] = "", tag[160] = "";
 	if (role && !strcmp(role, "ai") && hk_agent_name[0]) snprintf(by, sizeof by, ",\"by\":\"%.23s\"", hk_agent_name);
-	snprintf(line, sizeof(line), "{\"type\":\"message\",\"role\":\"%.16s\"%s,\"text\":\"%.4095s\"}", role, by, esc);
+	if (role && !strcmp(role, "ai")) hkReplyTag(tag, sizeof tag);
+	/* "at": when it was said, so a page drawing it later (a replay, a reconnect) can mark a
+	   long gap with the time (12-06) */
+	snprintf(line, sizeof(line), "{\"type\":\"message\",\"role\":\"%.16s\"%s%s,\"text\":\"%.4095s\",\"at\":%ld}", role, by, tag, esc, (long)hk_time_unix());
 	clPipeEmitRaw(line);
 }
 
@@ -9418,9 +9548,64 @@ static void aiFreeMessages(aiData *data) {
 	data->messages = NULL;
 	data->message_count = 0;
 	data->message_cap = 0;
+	data->compact_floor = data->compact_pct = 0;
 }
 
-static char *aiBuildMessagesJson(aiData *data) {
+/* A tool turn kept in chat-completions shape (hkFnToolExecAll's), as Responses API
+   input items: the assistant's words if any, then a function_call per call; a
+   tool's answer becomes a function_call_output. The stored strings are already
+   JSON-escaped and go out as they are. NULL: not a tool turn, send it as stored. */
+static char *hkResponsesItems(const char *role, const char *body) {
+	char *out = NULL;
+	size_t len = 0, cap = 0;
+	if (!strcmp(role, "tool")) {
+		char *id = hkExtractJsonString(body, "tool_call_id");
+		char *res = hkExtractJsonString(body, "content");
+		if (id && res) {
+			static const char A[] = "{\"type\":\"function_call_output\",\"call_id\":\"", B[] = "\",\"output\":\"";
+			hkSbAdd(&out, &len, &cap, A, sizeof(A) - 1);
+			hkSbAdd(&out, &len, &cap, id, strlen(id));
+			hkSbAdd(&out, &len, &cap, B, sizeof(B) - 1);
+			hkSbAdd(&out, &len, &cap, res, strlen(res));
+			hkSbAdd(&out, &len, &cap, "\"}", 2);
+		}
+		free(id); free(res);
+		return out;
+	}
+	const char *tc = strstr(body, "\"tool_calls\":[");
+	if (strcmp(role, "assistant") || !tc) return NULL;
+	if (strncmp(body, "\"content\":null", 15)) {
+		char *text = hkExtractJsonString(body, "content");
+		if (text && *text) {
+			static const char A[] = "{\"role\":\"assistant\",\"content\":\"";
+			hkSbAdd(&out, &len, &cap, A, sizeof(A) - 1);
+			hkSbAdd(&out, &len, &cap, text, strlen(text));
+			hkSbAdd(&out, &len, &cap, "\"}", 2);
+		}
+		free(text);
+	}
+	for (const char *p = tc; (p = strstr(p, "{\"id\":\"")) != NULL; p += 7) {
+		char *id = hkExtractJsonString(p, "id"), *name = hkExtractJsonString(p, "name");
+		char *args = hkExtractJsonString(p, "arguments");
+		if (id && name && args) {
+			static const char A[] = "{\"type\":\"function_call\",\"call_id\":\"", B[] = "\",\"name\":\"",
+			                  C[] = "\",\"arguments\":\"";
+			if (len) hkSbAdd(&out, &len, &cap, ",", 1);
+			hkSbAdd(&out, &len, &cap, A, sizeof(A) - 1);
+			hkSbAdd(&out, &len, &cap, id, strlen(id));
+			hkSbAdd(&out, &len, &cap, B, sizeof(B) - 1);
+			hkSbAdd(&out, &len, &cap, name, strlen(name));
+			hkSbAdd(&out, &len, &cap, C, sizeof(C) - 1);
+			hkSbAdd(&out, &len, &cap, args, strlen(args));
+			hkSbAdd(&out, &len, &cap, "\"}", 2);
+		}
+		free(id); free(name); free(args);
+	}
+	return out;
+}
+
+/* responses: ChatGPT's Responses API, where a tool turn is input items of its own */
+static char *aiBuildMessagesJson(aiData *data, int responses) {
 	int cap = 4096;
 	char *out = malloc(cap);
 	if (!out) return NULL;
@@ -9459,6 +9644,13 @@ static char *aiBuildMessagesJson(aiData *data) {
 			memcpy(out + len, content, clen);
 			len += clen;
 			out[len++] = '}';
+		} else if (data->messages[i].raw == 2 && responses
+		           && (with_img = hkResponsesItems(data->messages[i].role, content)) != NULL) {
+			int wl = (int)strlen(with_img);
+			if (len + wl + 8 >= cap) { while (cap < len + wl + 8) cap *= 2; out = realloc(out, cap); }
+			memcpy(out + len, with_img, wl);
+			len += wl;
+			free(with_img);
 		} else if (data->messages[i].raw == 2) {
 			int need2 = len + clen + 64;
 			if (need2 >= cap) { while (cap < need2) cap *= 2; out = realloc(out, cap); }
@@ -10729,6 +10921,12 @@ static char *hkBuildToolsSchema(int provider_format) {
 				t->name, desc_esc, t->props,
 				(*t->required) ? ",\"required\":[" : "",
 				t->required, req_close_end);
+		} else if (provider_format == 2) {    /* the Responses API: no "function" wrapper */
+			len += snprintf(out + len, cap - len,
+				"{\"type\":\"function\",\"name\":\"%s\",\"description\":\"%s\",\"parameters\":{\"type\":\"object\",\"properties\":{%s}%s%s%s}}",
+				t->name, desc_esc, t->props,
+				(*t->required) ? ",\"required\":[" : "",
+				t->required, req_close_end);
 		} else {
 			len += snprintf(out + len, cap - len,
 				"{\"type\":\"function\",\"function\":{\"name\":\"%s\",\"description\":\"%s\",\"parameters\":{\"type\":\"object\",\"properties\":{%s}%s%s%s}}}",
@@ -10749,6 +10947,10 @@ static char *hkBuildToolsSchema(int provider_format) {
 		if (provider_format == 0)
 			len += snprintf(out + len, cap - len,
 				",{\"name\":\"%s\",\"description\":\"%s\",\"input_schema\":%s}",
+				m->qualified, desc_esc, m->schema);
+		else if (provider_format == 2)
+			len += snprintf(out + len, cap - len,
+				",{\"type\":\"function\",\"name\":\"%s\",\"description\":\"%s\",\"parameters\":%s}",
 				m->qualified, desc_esc, m->schema);
 		else
 			len += snprintf(out + len, cap - len,
@@ -11143,9 +11345,13 @@ static int hkToolApprovalInner(const char *name, const char *input_json) {
 #if HK_ATTACH
 		if (hs_attached && hkEmitToolRequest(name, subject, kind, input_json)) hs_answer_armed = 1;
 #endif
-		hkStatus("blocked", "permission");
+		{
+			char why[HK_STATUS_MSG + 1];
+			snprintf(why, sizeof why, "allow %s %s?", name, subject ? subject : "");
+			hkStatus("blocked", "permission", why);
+		}
 		int pick = clPopupSelect("allow?", choices, hs_remote ? 2 : 3, 0, NULL);
-		hkStatus("working", NULL);
+		hkStatus("working", NULL, NULL);
 #if HK_ATTACH
 		if (hs_answer_armed) { hs_answer_armed = 0; pick = hsAttachSettle(pick); }
 #endif
@@ -11678,9 +11884,14 @@ static char *hkExecToolRun(const char *name, const char *input_json) {
 		/* the keyboard, as an approval takes it: unclaimed, the line reader read the
 		   same tty and an enter meant for the menu went to the field, the turn stuck */
 		hkClaimStdin();
-		hkStatus("blocked", "question");
+		{
+			char *q = hkJsonFirst(input_json, "question", "prompt", "text", "q", NULL);
+			char *qt = q ? hkJsonUnescape(q, (int)strlen(q)) : NULL;
+			hkStatus("blocked", "question", qt);
+			free(q); free(qt);
+		}
 		char *ans = hkToolAskUser(input_json);
-		hkStatus("working", NULL);
+		hkStatus("working", NULL, NULL);
 		hkReleaseStdin();
 		return ans;
 	}
@@ -12558,13 +12769,14 @@ static int aiBuildRequest(aiData *data, enum aiProviderType type, hkReqParts *ou
 	   — it is about to be interpolated into a quoted shell argument. */
 	hkTrimSecret(&E.ai_api_key);
 	memset(out, 0, sizeof(*out));
-	char *msgs = aiBuildMessagesJson(data);
+	int chatgpt = type == AI_PROVIDER_OPENAI && hkOAuthIs("chatgpt");
+	char *msgs = aiBuildMessagesJson(data, chatgpt);
 	if (!msgs) return -1;
 
 	const char *endpoint = E.ai_endpoint;
 	const char *model = E.ai_model;
 	const char *api_key = E.ai_api_key;
-	int max_tokens = E.ai_max_tokens > 0 ? E.ai_max_tokens : 4096;
+	int max_tokens = E.ai_max_tokens > 0 ? E.ai_max_tokens : hkOutputCap(type, model);
 	if (E.ai_tools_enabled) {
 		int floor = (type == AI_PROVIDER_ANTHROPIC) ? 8192 : 4096;
 		if (max_tokens < floor) max_tokens = floor;
@@ -12584,8 +12796,11 @@ static int aiBuildRequest(aiData *data, enum aiProviderType type, hkReqParts *ou
 
 	int tools_on = E.ai_tools_enabled;
 	if (E.ai_toolmode == 1) tools_on = 0;
-	if (hkSubProse()) tools_on = 0;
-	int chatgpt = type == AI_PROVIDER_OPENAI && hkOAuthIs("chatgpt");
+	/* Claude over a subscription takes tools as text. ChatGPT's do not: GPT says
+	   "now I'll run the tests" and expects a function call to follow, and with the
+	   calls written as text the reply ended there, a step at a time. */
+	if (hkOAuthIs("anthropic")) tools_on = 0;
+	if (chatgpt && !hkProjectTrusted()) tools_on = 0;   /* the prompt says there are none */
 	if (type == AI_PROVIDER_MITHRAEUM) tools_on = 0;
 	if (tools_on && E.ai_tool_gate && data->message_count > 0) {
 		aiMessage *last = &data->messages[data->message_count - 1];
@@ -12611,7 +12826,7 @@ static int aiBuildRequest(aiData *data, enum aiProviderType type, hkReqParts *ou
 	char *anth_tools = NULL, *fn_tools = NULL;
 	if (tools_on) {
 		anth_tools = hkBuildToolsSchema(0);
-		fn_tools = hkBuildToolsSchema(1);
+		fn_tools = hkBuildToolsSchema(chatgpt ? 2 : 1);
 	}
 
 	char *msgs_with_sys = NULL;
@@ -12747,10 +12962,14 @@ static int aiBuildRequest(aiData *data, enum aiProviderType type, hkReqParts *ou
 		if (chatgpt) {
 			/* Responses API: the system prompt is "instructions", and plain
 			   {role, content} messages are valid input items as they are. */
+			int need = bodycap + (fn_tools ? (int)strlen(fn_tools) : 0) + 128;
+			if (need > bodycap) { body = realloc(body, need); bodycap = need; }
 			snprintf(body, bodycap,
-				"{\"model\":\"%s\",\"instructions\":\"%s\",\"input\":%s,"
+				"{\"model\":\"%s\",\"instructions\":\"%s\",\"input\":%s%s%s%s,"
 				"\"stream\":true,\"store\":false}",
-				model ? model : "gpt-6-luna", sys_esc ? sys_esc : "", msgs);
+				model ? model : "gpt-6-luna", sys_esc ? sys_esc : "", msgs,
+				fn_tools ? ",\"tools\":" : "", fn_tools ? fn_tools : "",
+				fn_tools ? ",\"tool_choice\":\"auto\",\"parallel_tool_calls\":false" : "");
 			break;
 		}
 		if (!endpoint) endpoint = "https://api.openai.com";
@@ -12819,7 +13038,7 @@ static int aiBuildRequest(aiData *data, enum aiProviderType type, hkReqParts *ou
 		} else {
 			snprintf(auth, sizeof(auth), "-H 'x-api-key: %s'", api_key);
 		}
-		out->stream = oauth || (E.ai_stream && !(E.ai_tools_enabled && hkProjectTrusted()));
+		out->stream = hkAnthropicStreams();      /* as hkOutputCap reckons it */
 		snprintf(url, sizeof(url), "%s/v1/messages", endpoint);
 		snprintf(hdr, sizeof(hdr), "%s -H 'anthropic-version: 2023-06-01'%s%s",
 		         auth, out->stream ? " -H 'accept: text/event-stream'" : "",
@@ -13530,6 +13749,35 @@ static char *hkResumeDigest(char **lines, int upto, int first) {
 	return out;
 }
 
+/* Fold at HK_CTX_TRIGGER, and not again until the chat has grown HK_CTX_REFOLD points
+   since the last fold. A big system prompt in a small window (a local model on the
+   phone: about 2k of 4096 tokens) left a fold a few points under the line, the next
+   turn crossed it again, and every turn refolded. A fold rewrites the start of the
+   chat, which a local engine then reads again from there: 70-90 s a turn on the phone
+   instead of 10 (12-04). A chat that really overflows still comes back as the engine's
+   or the provider's error, and is folded or trimmed there. The folded count, or 0.
+   Caller must NOT hold data->lock. */
+#define HK_CTX_REFOLD 10
+static int hkShouldFold(aiData *data) {
+	int pct = hkContextPercent(data);
+	return pct >= HK_CTX_TRIGGER && data->message_count > data->compact_floor
+	    && (data->compact_pct <= 0 || pct >= data->compact_pct + HK_CTX_REFOLD);
+}
+static int hkAutoFold(aiData *data) {
+	if (!hkShouldFold(data)) return 0;
+	int before = hkContextPercent(data);
+	int folded = hkCompactHistory(data);
+	data->compact_floor = data->message_count + 4;
+	if (folded > 0) {
+		data->compact_pct = hkContextPercent(data);
+		pthread_mutex_lock(&data->lock);
+		aiSayf(data, "(context was %d%% full \xE2\x80\x94 folded %d earlier messages into a summary; now %d%%)",
+		       before, folded, data->compact_pct);
+		pthread_mutex_unlock(&data->lock);
+	}
+	return folded;
+}
+
 /* The provider refused the conversation as too long: fold it and ask again, once
    a turn. 1 when it folded. Caller must NOT hold data->lock. */
 static int hkFoldAfterOverflow(aiData *data, const char *body, int *tried) {
@@ -13538,6 +13786,7 @@ static int hkFoldAfterOverflow(aiData *data, const char *body, int *tried) {
 	int folded = hkCompactHistory(data);
 	if (folded <= 0) return 0;
 	data->compact_floor = data->message_count + 4;
+	data->compact_pct = hkContextPercent(data);
 	pthread_mutex_lock(&data->lock);
 	aiSayf(data, "(the provider said the context was full \xE2\x80\x94 folded %d earlier messages into a summary; now %d%%)",
 	       folded, hkContextPercent(data));
@@ -13588,6 +13837,17 @@ static char *hkNormalizeToolDialect(const char *s) {
 	/* Repair first, then normalise — a repaired string still has to go
 	   through the dialect rewrites below. */
 	char *pre = NULL;
+	/* GPT writing a call as text closed it in a special token's spelling, <|tool|>
+	   (12-04, the garden), and the call showed as prose instead of running */
+	if (strstr(s, "<|tool|>") || strstr(s, "<|/tool|>")) {
+		size_t o = 0, cap = 0;
+		if (hkSbAdd(&pre, &o, &cap, "", 0) != 0) return NULL;
+		for (const char *p = s; *p; ) {
+			size_t k = !strncmp(p, "<|tool|>", 8) ? 8 : !strncmp(p, "<|/tool|>", 9) ? 9 : 0;
+			if (k) { hkSbAdd(&pre, &o, &cap, "</tool>", 7); p += k; }
+			else hkSbAdd(&pre, &o, &cap, p++, 1);
+		}
+	}
 	for (int i = 0; i < 8; i++) {
 		char *r = hkRepairOrphanToolClose(pre ? pre : s);
 		if (!r) break;
@@ -14308,6 +14568,38 @@ static void clStopAnim(aiData *data) {
 	data->anim_t0 = 0;
 }
 
+/* Tool rounds a turn may take before it stops to ask for "continue". 25 kept a small local
+   model from looping forever, and stopped Opus three times on one real task (12-06, a turn
+   of 8 minutes at 25). A model in the cloud gets 100: a call repeated with nothing changed
+   still stops the turn at once (hk_repeat_count, dup_stop), whatever the count.
+   HAKO_MAX_ITERS sets it, 1 to 500. */
+/* Anthropic streams a reply when hako signs in with Claude, or when it may stream at all:
+   tools in a trusted folder go whole (the request builder below asks the same). */
+static int hkAnthropicStreams(void) {
+	return hkOAuthIs("anthropic") || (E.ai_stream && !(E.ai_tools_enabled && hkProjectTrusted()));
+}
+
+/* How long a reply may run when ai_max_tokens names nothing. 4096 (8192 with tools on
+   Anthropic) had Opus split a file it was writing over several rounds (12-06, "the file
+   was too large for one write"): the big models write far longer, so they get room. Claude
+   gets 32000 streamed, 16000 whole (a reply that long without a stream runs into the
+   server's ten minutes); GPT-5 32000; everything else keeps 4096, since hosts turn away a
+   max above their model's own. */
+static int hkOutputCap(int type, const char *model) {
+	if (!model) return 4096;
+	if (type == AI_PROVIDER_ANTHROPIC && !strstr(model, "claude-3")
+	    && (strstr(model, "opus") || strstr(model, "sonnet") || strstr(model, "fable") || strstr(model, "haiku")))
+		return hkAnthropicStreams() ? 32000 : 16000;
+	if (type == AI_PROVIDER_OPENAI && !strncmp(model, "gpt-5", 5)) return 32000;
+	return 4096;
+}
+
+static int hkToolRoundCap(void) {
+	const char *mi = getenv("HAKO_MAX_ITERS");
+	if (mi && *mi) { int v = atoi(mi); if (v >= 1 && v <= 500) return v; }
+	return E.ai_provider_type == AI_PROVIDER_MITHRAEUM || E.ai_provider_type == AI_PROVIDER_OLLAMA ? 25 : 100;
+}
+
 /* Once per turn, after everything it printed: the spinner stops at every model
    round and before every approval, and a line each time buried the answer. */
 static void clSayWorkedFor(aiData *data, long ms) {
@@ -14617,7 +14909,85 @@ static int hkParseModelList(const char *json, char out[][96], int max) {
 	return n;
 }
 
+/* Models a sign-in (Claude's, ChatGPT's) would not serve to hako, as its provider said
+   (12-05: on a Claude sign-in Anthropic keeps Opus 5.5 to its own Claude Code). Kept in
+   ~/.hako/model-limits, a "<sign-in>\t<model>\t<when>" line each, for a few days: the
+   lists stop offering them, then hako asks again, since a provider can open a model
+   later. An API key has no such list: these are the sign-ins' own rules. */
+#define HK_LIMIT_DAYS 3
+static int hkModelLimitPath(char *out, size_t cap) {
+	char dir[512];
+	hkClawDirPath(dir, sizeof dir);
+	return dir[0] && hkFmtFits(out, cap, "%s/model-limits", dir);
+}
+
+static int hkModelLimited(const char *model) {
+	const char *who = E.ai_oauth_provider;
+	char path[640];
+	if (!who || !*who || !model || !*model || !hkModelLimitPath(path, sizeof path)) return 0;
+	long len = 0, now = hk_time_unix();
+	char *txt = hk_fs_read(path, 64 * 1024, &len);
+	int hit = 0;
+	for (char *line = txt, *nl = NULL; line && *line && !hit; line = nl ? nl + 1 : NULL) {
+		nl = strchr(line, '\n');
+		if (nl) *nl = '\0';
+		char sign[64], mod[128];
+		long when = 0;
+		if (sscanf(line, "%63[^\t]\t%127[^\t]\t%ld", sign, mod, &when) == 3
+		    && !strcmp(sign, who) && !strcmp(mod, model) && now - when < HK_LIMIT_DAYS * 86400L) hit = 1;
+	}
+	free(txt);
+	return hit;
+}
+
+/* This sign-in will not serve this model: noted (once, with the time), the expired let go. */
+static void hkModelLimit(const char *model) {
+	const char *who = E.ai_oauth_provider;
+	char path[640];
+	if (!who || !*who || !model || !*model || strpbrk(model, "\t\n") || !hkModelLimitPath(path, sizeof path)) return;
+	long len = 0, now = hk_time_unix();
+	char *txt = hk_fs_read(path, 64 * 1024, &len);
+	size_t cap = (txt ? (size_t)len : 0) + strlen(who) + strlen(model) + 64, n = 0;
+	char *out = malloc(cap);
+	if (!out) { free(txt); return; }
+	out[0] = '\0';
+	for (char *line = txt, *nl = NULL; line && *line; line = nl ? nl + 1 : NULL) {
+		nl = strchr(line, '\n');
+		if (nl) *nl = '\0';
+		char sign[64], mod[128];
+		long when = 0;
+		if (sscanf(line, "%63[^\t]\t%127[^\t]\t%ld", sign, mod, &when) != 3) continue;
+		if (now - when >= HK_LIMIT_DAYS * 86400L || (!strcmp(sign, who) && !strcmp(mod, model))) continue;
+		n = hkCatf(out, n, cap, "%s\t%s\t%ld\n", sign, mod, when);
+	}
+	n = hkCatf(out, n, cap, "%s\t%s\t%ld\n", who, model, now);
+	hk_fs_write(path, out, n, 0);
+	free(out);
+	free(txt);
+}
+
+/* A list without what this sign-in will not serve. */
+static int hkModelsDropLimited(char out[][96], int n) {
+	if (!E.ai_oauth_provider || !*E.ai_oauth_provider) return n;
+	int k = 0;
+	for (int i = 0; i < n; i++)
+		if (!hkModelLimited(out[i])) { if (k != i) memcpy(out[k], out[i], 96); k++; }
+	return k;
+}
+
+/* A provider's refusal of a model to a sign-in, as it words it (Anthropic's version gate,
+   ChatGPT's "not supported when using Codex with a ChatGPT account"). */
+static int hkModelGateText(const char *msg) {
+	return msg && (strstr(msg, "does not support this model") || strstr(msg, "is not supported when using")
+	               || strstr(msg, "not available on your plan"));
+}
+
+static int hkModelsLiveRaw(char out[][96], int max, int force, long *age);
 static int hkModelsLive(char out[][96], int max, int force, long *age) {
+	return hkModelsDropLimited(out, hkModelsLiveRaw(out, max, force, age));
+}
+
+static int hkModelsLiveRaw(char out[][96], int max, int force, long *age) {
 	if (age) *age = -1;
 	char path[1024];
 	hkModelsCachePath(path, sizeof(path));
@@ -14761,6 +15131,10 @@ static void hkHealModelForProvider(aiData *data) {
 
 static int hkGatherModels(char out[][96], int max) {
 	int n = 0;
+#ifdef HAKO_WASM
+	/* the host holds the weights (the hako app), not the page's storage: it names them */
+	if (E.ai_provider_type == AI_PROVIDER_MITHRAEUM) return hkModelsLive(out, max, 1, NULL);
+#endif
 	if (E.ai_provider_type == AI_PROVIDER_MITHRAEUM) {
 		const char *home = getenv("HOME"); if (!home) home = ".";
 		char mdir[1024];
@@ -14798,7 +15172,7 @@ static int hkGatherModels(char out[][96], int max) {
 		if (!*e) break;
 		p = e + 1;
 	}
-	return n;
+	return hkModelsDropLimited(out, n);
 }
 
 static int hkMithraeumRelocate(const char *model) {
@@ -14950,7 +15324,41 @@ static size_t hkTagSafe(const char *s, size_t n) {
    cut to one copy of a repeat that had already streamed. */
 static int g_hakm_kept = 0, g_hakm_looped = 0;
 
-#ifndef HAKO_WASM
+/* A host's answer to one request, where the engine is the host's (the browser
+   build in the iOS app, which links it in): an R frame is the reply, an E frame
+   the engine's error, as on the pipe. Anything else is no engine at all (a
+   plain browser tab), said as before there was a host. Newlines before the frame
+   are the host keeping a slow turn's request alive. tools/tests.c calls it
+   natively (HAKO_UNIT); no native path needs it. */
+#if defined(HAKO_WASM) || defined(HAKO_UNIT)
+static char *hkHakmReply(const char *r, char **eng) {
+	if (eng) *eng = NULL;
+	while (r && *r == '\n') r++;
+	const char *nl = r ? strchr(r, '\n') : NULL;
+	long len = nl ? strtol(r + 1, NULL, 10) : -1;
+	if (!nl || (r[0] != 'R' && r[0] != 'E') || len < 0) {
+		if (eng) *eng = strdup("Error: no local engine answered. Local models run in the hako app or in hako on a computer; :provider picks a cloud one");
+		return NULL;
+	}
+	size_t have = strlen(nl + 1);
+	size_t n = (size_t)len < have ? (size_t)len : have;   /* a short body is what came */
+	if (r[0] == 'E') {
+		if (eng) {
+			size_t cap = n + 32;
+			char *m = malloc(cap);
+			if (m) snprintf(m, cap, "Error: hakm: %.*s", (int)n, nl + 1);
+			*eng = m;
+		}
+		return NULL;
+	}
+	char *out = malloc(n + 1);
+	if (!out) return NULL;
+	memcpy(out, nl + 1, n);
+	out[n] = '\0';
+	return out;
+}
+#endif
+
 #ifndef HAKO_WASM
 static pid_t g_hakm_pid = -1;
 static FILE *g_hakm_w = NULL;
@@ -14959,22 +15367,59 @@ static char *g_hakm_weights = NULL;
 static int   g_hakm_err = -1;    /* read end of the engine's stderr */
 
 /* Whatever the engine has said on stderr since it started. */
-static int hkHakmErrText(char *out, size_t cap) {
-	if (g_hakm_err < 0 || cap < 2) return 0;
-	size_t n = 0;
-	for (;;) {
+/* The engine's stderr, read as it comes: it writes a stats line a turn, and a pipe
+   nobody reads fills (64 KB) and blocks it in fprintf, with hako waiting on its
+   reply for good: turn ~613 of a session (12-05, the engine chat). The last 2 KB
+   stay for a failure's message. fresh, if given, gets what this call read. */
+static char g_hakm_tail[2048];
+static size_t g_hakm_tail_n;
+static size_t hkHakmDrain(char *fresh, size_t fcap) {
+	size_t got = 0;
+	if (fresh && fcap) fresh[0] = 0;
+	while (g_hakm_err >= 0) {
+		char b[4096];
 #ifdef _WIN32
 		DWORD avail = 0;            /* a pipe here has no O_NONBLOCK: read only what is there */
-		if (!PeekNamedPipe((HANDLE)_get_osfhandle(g_hakm_err), NULL, 0, NULL, &avail, NULL) || !avail) break;
-		if (avail > cap - 1 - n) avail = (DWORD)(cap - 1 - n);
-		ssize_t r = read(g_hakm_err, out + n, avail);
+		if (!PeekNamedPipe((HANDLE)_get_osfhandle(g_hakm_err), NULL, 0, NULL, &avail, NULL)) {
+			close(g_hakm_err); g_hakm_err = -1;   /* the engine closed it */
+			break;
+		}
+		if (!avail) break;
+		ssize_t r = read(g_hakm_err, b, avail < sizeof b ? avail : (DWORD)sizeof b);
 #else
-		ssize_t r = read(g_hakm_err, out + n, cap - 1 - n);
+		ssize_t r = read(g_hakm_err, b, sizeof b);
+		if (r < 0 && errno == EINTR) continue;
 #endif
-		if (r <= 0) break;
-		n += (size_t)r;
-		if (n >= cap - 1) break;
+		if (r == 0) { close(g_hakm_err); g_hakm_err = -1; break; }   /* the engine closed it */
+		if (r < 0) break;                                              /* nothing more for now */
+		size_t n = (size_t)r, cap = sizeof g_hakm_tail - 1;
+		if (n >= cap) { memcpy(g_hakm_tail, b + n - cap, cap); g_hakm_tail_n = cap; }
+		else {
+			if (g_hakm_tail_n + n > cap) {
+				size_t drop = g_hakm_tail_n + n - cap;
+				memmove(g_hakm_tail, g_hakm_tail + drop, g_hakm_tail_n - drop);
+				g_hakm_tail_n -= drop;
+			}
+			memcpy(g_hakm_tail + g_hakm_tail_n, b, n);
+			g_hakm_tail_n += n;
+		}
+		g_hakm_tail[g_hakm_tail_n] = 0;
+		if (fresh && fcap > 1) {
+			size_t at = got < fcap - 1 ? got : fcap - 1, k = n < fcap - 1 - at ? n : fcap - 1 - at;
+			memcpy(fresh + at, b, k);
+			fresh[at + k] = 0;
+		}
+		got += n;
 	}
+	return got;
+}
+
+/* What the engine said last (up to cap - 1 bytes of it), for a failure's message. */
+static int hkHakmErrText(char *out, size_t cap) {
+	if (cap < 2) return 0;
+	hkHakmDrain(NULL, 0);
+	size_t n = g_hakm_tail_n < cap - 1 ? g_hakm_tail_n : cap - 1;
+	memcpy(out, g_hakm_tail + g_hakm_tail_n - n, n);
 	out[n] = 0;
 	while (n && (out[n-1] == '\n' || out[n-1] == '\r')) out[--n] = 0;
 	return n > 0;
@@ -15015,6 +15460,7 @@ static int hkHakmEnsure(const char *hakm, const char *weights) {
 		if (rc) { CloseHandle(iw); CloseHandle(or_); CloseHandle(er); return -1; }
 		g_hakm_pid = pid;
 		g_hakm_err = _open_osfhandle((intptr_t)er, _O_RDONLY | _O_BINARY);
+		g_hakm_tail_n = 0; g_hakm_tail[0] = 0;
 		int wfd = _open_osfhandle((intptr_t)iw, _O_WRONLY | _O_BINARY), rfd = _open_osfhandle((intptr_t)or_, _O_RDONLY | _O_BINARY);
 		g_hakm_w = wfd >= 0 ? _fdopen(wfd, "wb") : NULL;
 		g_hakm_r = rfd >= 0 ? _fdopen(rfd, "rb") : NULL;
@@ -15049,6 +15495,7 @@ static int hkHakmEnsure(const char *hakm, const char *weights) {
 	close(sv[1]);
 	close(ep[1]);
 	g_hakm_err = ep[0];
+	g_hakm_tail_n = 0; g_hakm_tail[0] = 0;          /* a new engine's words only */
 	{ int fl = fcntl(g_hakm_err, F_GETFL, 0); if (fl >= 0) fcntl(g_hakm_err, F_SETFL, fl | O_NONBLOCK); }
 	g_hakm_pid = pid;
 	g_hakm_w = fdopen(sv[0], "w");
@@ -15081,6 +15528,7 @@ static char *hkHakmRoundtrip(const char *frame, size_t flen, char **eng) {
 	/* "T" frames are tokens as they are sampled; "R"/"E" ends the reply. */
 	for (;;) {
 #ifdef _WIN32
+		hkHakmDrain(NULL, 0);              /* no poll for a pipe here: read its stderr between frames */
 		if (E.interrupt) { if (streamed) clStreamEnd(&sline); return NULL; }
 #else
 		/* A stop is SIGUSR1 (hkAbortTurn). Engine v0.0.11+ answers it with R inside a
@@ -15102,8 +15550,9 @@ static char *hkHakmRoundtrip(const char *frame, size_t flen, char **eng) {
 				if (now - heard > 10000 || now - stop_at > 30000) return NULL;
 				if (now - kick_at >= 200) { if (g_hakm_pid > 0) kill(g_hakm_pid, SIGUSR1); kick_at = now; }
 			}
-			struct pollfd pf = { fileno(g_hakm_r), POLLIN, 0 };
-			int pr = poll(&pf, 1, 200);
+			struct pollfd pf[2] = { { fileno(g_hakm_r), POLLIN, 0 }, { g_hakm_err, POLLIN, 0 } };
+			int pr = poll(pf, g_hakm_err >= 0 ? 2 : 1, 200);
+			if (pr > 0 && pf[1].revents && !pf[0].revents) { hkHakmDrain(NULL, 0); continue; }   /* its stderr, mid-turn */
 			if (pr > 0 || (pr < 0 && errno != EINTR)) break;
 		}
 #endif
@@ -15154,9 +15603,9 @@ static char *hkHakmRoundtrip(const char *frame, size_t flen, char **eng) {
 #undef HK_HOLD_OUT
 	if (streamed && quiet) { clStreamUnecho(&sline); sline.len = 0; }
 	if (streamed) clStreamEnd(&sline);
-	if (E.debug) {                     /* the engine's own notes, printed safely */
+	{                                  /* always read (a full pipe blocks the engine); shown in debug */
 		char dbg[1024];
-		if (hkHakmErrText(dbg, sizeof(dbg))) {
+		if (hkHakmDrain(dbg, sizeof(dbg)) && E.debug) {
 			for (char *q = dbg, *nl; q && *q; q = nl ? nl + 1 : NULL) {
 				nl = strchr(q, '\n');
 				if (nl) *nl = '\0';
@@ -15188,13 +15637,33 @@ static char *hkHakmRoundtrip(const char *frame, size_t flen, char **eng) {
 	return out;
 }
 #else
+/* A browser tab cannot start the engine, but its host may hold one: the iOS app
+   links it in. The same request frames go to hakm://serve/<model> through
+   hk_http, one exchange per turn with stream 0 (hk_http here hands back a whole
+   reply, so there are no T frames to show), and the host answers with the R or
+   E frame (hkHakmReply). */
+static char g_hakm_model[128];
 static void hkHakmKill(void) { }
-static char *hkHakmRoundtrip(const char *frame, size_t flen, char **eng) {
-	(void)frame; (void)flen;
-	if (eng) *eng = NULL;
-	return NULL;
+static int hkHakmEnsure(const char *hakm, const char *weights) {
+	(void)hakm;
+	snprintf(g_hakm_model, sizeof g_hakm_model, "%s", weights ? weights : "");
+	return 0;
 }
-#endif
+static char *hkHakmRoundtrip(const char *frame, size_t flen, char **eng) {
+	g_hakm_kept = g_hakm_looped = 0;
+	if (eng) *eng = NULL;
+	char url[192], *body = malloc(flen + 1);
+	if (!body) return NULL;
+	memcpy(body, frame, flen);
+	body[flen] = '\0';
+	snprintf(url, sizeof url, "hakm://serve/%s", g_hakm_model);
+	hkHttpReq rq = { .method = "POST", .url = url, .headers = "-H 'Content-Type: text/plain; charset=utf-8'", .body = body };
+	char *r = hk_http_fetch(&rq);
+	free(body);
+	char *out = hkHakmReply(r, eng);
+	free(r);
+	return out;
+}
 #endif
 
 /* Stop the turn that is in flight. */
@@ -15403,14 +15872,13 @@ static void hkPhoneFinal(const char *content) {
 }
 
 static char *hkMithraeumChat(aiData *data, char **err) {
-#ifdef HAKO_WASM
-	/* The engine is a separate process; a browser tab cannot start one. */
-	(void)data;
-	if (err) *err = strdup("Error: local models are not in the browser yet — pick a cloud provider (:provider)");
-	return NULL;
-#else
 	hkPrewarmJoin();
 	const char *model = E.ai_model ? E.ai_model : "hako-sho";
+#ifdef HAKO_WASM
+	/* the weights are the host's to find (hkHakmRoundtrip): only the name goes */
+	char *path = strdup(model), *hakm = strdup("host");
+	if (!path || !hakm) { free(path); free(hakm); if (err) *err = strdup("Error: out of memory"); return NULL; }
+#else
 	char *path = hkMithraeumModelPath(model);
 	if (!path) { if (err) *err = strdup("Error: out of memory"); return NULL; }
 
@@ -15469,12 +15937,17 @@ static char *hkMithraeumChat(aiData *data, char **err) {
 		free(path);
 		return NULL;
 	}
+#endif
 
 	const char *sys = (data->system_prompt && *data->system_prompt) ? data->system_prompt : NULL;
 	int ntok = E.ai_max_tokens > 0 ? E.ai_max_tokens : 1024;
 	if (E.ai_tools_enabled && ntok < 3072) ntok = 3072;
+#ifdef HAKO_WASM
+	hk_local_stream = 0;               /* one whole reply per exchange (hkHakmRoundtrip) */
+#else
 	hk_local_stream = ((!E.pipe_mode && !E.output_json && !hk_bench_mode
 	                   && E.color_enabled && isatty(STDOUT_FILENO)) || E.serve_mode) ? 1 : 0;
+#endif
 
 	{
 	size_t fl = 0;
@@ -15489,9 +15962,7 @@ static char *hkMithraeumChat(aiData *data, char **err) {
 	char engine_said[1024] = "";
 	int trimmed = 0;
 	for (int attempt = 0; attempt < 2 && !out; attempt++) {
-#ifndef HAKO_WASM
 		if (hkHakmEnsure(hakm, path) != 0) break;
-#endif
 		char *eng = NULL;
 		out = hkHakmRoundtrip(fb, fl, &eng);
 		if (g_hakm_kept) break;            /* stopped on purpose; the engine lives on */
@@ -15533,6 +16004,7 @@ static char *hkMithraeumChat(aiData *data, char **err) {
 			return NULL;
 		}
 		if (!out) {
+#ifndef HAKO_WASM
 			hkHakmErrText(engine_said, sizeof(engine_said));
 			/* The pipe closes a beat before the child is reapable, so a single
 			   WNOHANG probe usually saw "still running" and the exit status was
@@ -15558,6 +16030,7 @@ static char *hkMithraeumChat(aiData *data, char **err) {
 					         "%s(exited with status %d)", at ? "\n  " : "", WEXITSTATUS(st));
 				}
 			}
+#endif
 			hkHakmKill();
 			if (E.interrupt) break;        /* a stop is no reason to start another engine */
 		}
@@ -15581,12 +16054,16 @@ static char *hkMithraeumChat(aiData *data, char **err) {
 			}
 			else
 				snprintf(m, sizeof(m),
+#ifdef HAKO_WASM
+					"Error: the engine in this app did not answer");
+#else
 					"Error: hakm engine unavailable (spawn or transport failed), and it said "
 					"nothing.\n  check it runs: hakm --version\n"
 #ifdef _WIN32
 					"  reinstall, in PowerShell: irm https://raw.githubusercontent.com/mithraeums/hako/main/install.ps1 | iex");
 #else
 					"  reinstall: curl -fsSL https://mithraeums.github.io/hakm.sh | sh");
+#endif
 #endif
 			*err = strdup(m);
 		}
@@ -15596,7 +16073,6 @@ static char *hkMithraeumChat(aiData *data, char **err) {
 	while (total && (out[total-1] == '\n' || out[total-1] == '\r')) out[--total] = '\0';
 	return out;
 	}
-#endif
 }
 
 static int hkShouldNudgeWrite(const char *content, const char *ask) {
@@ -15745,6 +16221,18 @@ static void hkReportEmpty(aiData *data, const char *body, const char *what) {
 				label,
 				reason ? " (finish_reason: " : "", reason ? reason : "", reason ? ")" : "",
 				body);
+		} else if (E.ai_oauth_provider && E.ai_model && hkModelGateText(msg ? msg : body)) {
+			/* a sign-in's own rule, not a fault: said plainly, the way out named, and the
+			   model left off this sign-in's lists for a while (12-05: Opus 5.5 on a Claude
+			   sign-in). An API key is the provider's door for programs like hako */
+			int claude = !strcmp(E.ai_oauth_provider, "anthropic"), gpt = !strcmp(E.ai_oauth_provider, "chatgpt");
+			hkModelLimit(E.ai_model);
+			snprintf(err, sizeof(err),
+				"%s is not open to a %s sign-in from hako: %s keeps it to its own app. hako leaves it off this "
+				"sign-in's lists for now. %s:model picks one this sign-in serves",
+				E.ai_model, claude ? "Claude" : gpt ? "ChatGPT" : E.ai_oauth_provider,
+				claude ? "Anthropic" : gpt ? "OpenAI" : "the provider",
+				claude ? "With an API key it works (:login anthropic-api); " : gpt ? "With an API key it works (:login openai); " : "");
 		} else {
 			snprintf(err, sizeof(err), "Error: %s — %.200s",
 			         label, msg ? msg : body);
@@ -15752,6 +16240,11 @@ static void hkReportEmpty(aiData *data, const char *body, const char *what) {
 			long secs = hkExtractJsonInt(body, "resets_in_seconds");
 			long at = secs > 0 ? 0 : hkExtractJsonInt(body, "resets_at");
 			if (secs <= 0 && at > hk_time_unix()) secs = at - hk_time_unix();
+			/* Anthropic's says only "try again later": its windows, from the headers, say when */
+			if (secs <= 0 && strstr(msg ? msg : body, "rate limit")) {
+				int w = hkLimMain();
+				if (w >= 0 && hk_lim[w].reset > hk_time_unix()) secs = hk_lim[w].reset - hk_time_unix();
+			}
 			if (secs > 0) {
 				size_t o = strlen(err);
 				if (secs >= 3600) hkCatf(err, o, sizeof err, " (resets in %ldh %ldm)", secs / 3600, secs % 3600 / 60);
@@ -15957,8 +16450,7 @@ static void *aiWorkerTurn(void *arg) {
 	}
 	free(prompt);
 
-	int max_iters = 25;
-	{ const char *mi = getenv("HAKO_MAX_ITERS"); if (mi && *mi) { int v = atoi(mi); if (v >= 1 && v <= 40) max_iters = v; } }
+	int max_iters = hkToolRoundCap();
 	/* One move per task: the bench asks what the model does FIRST, not whether
 	   it eventually stumbles onto the right call after three tries. */
 	if (hk_bench_mode) max_iters = 1;
@@ -16021,18 +16513,7 @@ static void *aiWorkerTurn(void *arg) {
 		   thing again; spend the remaining iterations on nothing. */
 		if (hk_repeat_count > HK_REPEAT_LIMIT) break;
 
-		if (hkContextPercent(data) >= HK_CTX_TRIGGER &&
-		    data->message_count > data->compact_floor) {
-			int before = hkContextPercent(data);
-			int folded = hkCompactHistory(data);
-			data->compact_floor = data->message_count + 4;
-			if (folded > 0) {
-				pthread_mutex_lock(&data->lock);
-				aiSayf(data, "(context was %d%% full — folded %d earlier messages into a summary; now %d%%)",
-				       before, folded, hkContextPercent(data));
-				pthread_mutex_unlock(&data->lock);
-			}
-		}
+		hkAutoFold(data);
 		data->turn_index++;
 		clStartAnim(data);
 
@@ -16250,7 +16731,8 @@ static void *aiWorkerTurn(void *arg) {
 		}
 
 		int oauth_anth_resp = E.ai_oauth_provider && !strcmp(E.ai_oauth_provider, "anthropic");
-		/* ChatGPT's Responses stream rides the same prose path as Claude's */
+		/* ChatGPT's Responses stream rides the same live path as Claude's; its
+		   function calls arrive as output items beside the text */
 		int chatgpt_resp = E.ai_provider_type == AI_PROVIDER_OPENAI && hkOAuthIs("chatgpt");
 		int streaming_mode = chatgpt_resp || ((E.ai_provider_type == AI_PROVIDER_ANTHROPIC) &&
 			(oauth_anth_resp || (E.ai_stream && !(E.ai_tools_enabled && hkProjectTrusted()))));
@@ -16271,6 +16753,10 @@ static void *aiWorkerTurn(void *arg) {
 			   then printed it off the rail — and dropped any prose before a tool. */
 			int quiet = 0;
 			clStreamLine sline = { {0}, 0, 0, 0, 0 };
+			/* ChatGPT's function calls, as chat-completions tool_calls for hkFnToolExecAll */
+			char *fncalls = NULL;
+			size_t fn_len = 0, fn_cap = 0;
+			int fn_n = 0;
 
 			char *lheap = NULL, *line;
 			for (;;) {
@@ -16282,6 +16768,32 @@ static void *aiWorkerTurn(void *arg) {
 
 				if (strncmp(line, "data: ", 6) != 0) continue;
 				const char *payload = line + 6;
+				if (chatgpt_resp && strstr(payload, "\"response.output_item.done\"")) {
+					char *item = hkExtractJsonObject(payload, "item");
+					char *ty = item ? hkExtractJsonString(item, "type") : NULL;
+					if (ty && !strcmp(ty, "function_call")) {
+						char *nm = hkExtractJsonString(item, "name"), *ar = hkExtractJsonString(item, "arguments");
+						char *ci = hkExtractJsonString(item, "call_id");
+						if (nm && ar) {
+							char gen[24];
+							if (!ci) snprintf(gen, sizeof gen, "call_%d", fn_n);
+							static const char A[] = "{\"id\":\"", B[] = "\",\"type\":\"function\",\"function\":{\"name\":\"",
+							                  C[] = "\",\"arguments\":\"";
+							if (fn_n) hkSbAdd(&fncalls, &fn_len, &fn_cap, ",", 1);
+							hkSbAdd(&fncalls, &fn_len, &fn_cap, A, sizeof(A) - 1);
+							hkSbAdd(&fncalls, &fn_len, &fn_cap, ci ? ci : gen, strlen(ci ? ci : gen));
+							hkSbAdd(&fncalls, &fn_len, &fn_cap, B, sizeof(B) - 1);
+							hkSbAdd(&fncalls, &fn_len, &fn_cap, nm, strlen(nm));
+							hkSbAdd(&fncalls, &fn_len, &fn_cap, C, sizeof(C) - 1);
+							hkSbAdd(&fncalls, &fn_len, &fn_cap, ar, strlen(ar));
+							hkSbAdd(&fncalls, &fn_len, &fn_cap, "\"}}", 3);
+							fn_n++;
+						}
+						free(nm); free(ar); free(ci);
+					}
+					free(ty); free(item);
+					continue;
+				}
 				if (!strstr(payload, chatgpt_resp ? "\"response.output_text.delta\"" : "content_block_delta"))
 					continue;
 				char *raw = hkExtractJsonString(payload, chatgpt_resp ? "delta" : "text");
@@ -16381,6 +16893,31 @@ static void *aiWorkerTurn(void *arg) {
 				free(clean);
 			}
 
+			if (fn_n && !E.interrupt) {
+				/* the words before the calls go with them, as one assistant turn */
+				pthread_mutex_lock(&data->lock);
+				hkUpdateUsage(data, full_response);
+				free(data->current_response);
+				data->current_response = NULL;
+				if (acc_len > 0) {
+					aiPushHistoryStore(data, acc, HK_ROLE_AI);
+					hkLogMessage("assistant", acc);
+					data->current_response = acc;
+				} else free(acc);
+				pthread_mutex_unlock(&data->lock);
+				char *calls = NULL;
+				size_t cl = 0, cc = 0;
+				hkSbAdd(&calls, &cl, &cc, "{\"tool_calls\":[", 15);
+				hkSbAdd(&calls, &cl, &cc, fncalls, fn_len);
+				hkSbAdd(&calls, &cl, &cc, "]}", 2);
+				free(fncalls);
+				int n = calls ? hkFnToolExecAll(data, calls) : 0;
+				free(calls);
+				free(full_response);
+				if (n > 0) { used_tool = 1; continue; }
+				break;
+			}
+			free(fncalls);
 			if (acc_len > 0) {
 				char *fixed = hkNormalizeToolDialect(acc);
 				if (fixed) { free(acc); acc = fixed; acc_len = strlen(acc); }
@@ -16631,7 +17168,8 @@ static void *aiWorkerTurn(void *arg) {
 		aiAddHistory(data, "(stopped: the same tool call was repeating with no progress)");
 	else if (dup_stop)
 		aiAddHistory(data, "(stopped: it asked again for a call it already ran, with nothing changed since)");
-	else if (iter >= max_iters && used_tool) aiSayf(data, "(tool loop cap: %d tool rounds this turn. continue picks it up; HAKO_MAX_ITERS raises it, up to 40)", max_iters);
+	else if (iter >= max_iters && used_tool) aiSayf(data, "(tool loop cap: %d tool rounds this turn. continue picks it up; HAKO_MAX_ITERS raises it)", max_iters);
+	hkLimitsWarn(data);
 	data->last_turn_ms = clWallMs() - data->turn_start_ms;
 	data->streaming = 0;
 	pthread_mutex_unlock(&data->lock);
@@ -17488,12 +18026,42 @@ static int hkHandleSlashCmd(aiData *data, const char *prompt) {
 	if (strncmp(cmd, "pull", cmdlen) == 0 && cmdlen == 4) {
 		const char *m = (arg && *arg) ? arg : E.ai_model;
 		if (!m || !*m) { aiAddHistory(data, "usage: :pull <model>  (or set one with :model first)"); return 1; }
+#ifdef HAKO_WASM
+		{
+			/* a page keeps no weights; a host with the engine fetches them (the hako
+			   app, in the background) and says how it went, a name or an .mlf2 link */
+			char url[1100];
+			snprintf(url, sizeof url, "hakm://pull/%s", m);
+			hkHttpReq rq = { .method = "POST", .url = url };
+			char *r = hk_http_fetch(&rq);
+			aiAddHistory(data, r && *r && *r != '{' ? r
+				: "a browser tab cannot keep a model: :pull runs in hako on a computer, or in the hako app");
+			free(r);
+			return 1;
+		}
+#endif
 		if (hkMithraeumRelocate(m)) { aiAddHistory(data, "already installed (linked into ~/.hako/models)."); return 1; }
 		hkPullModel(m);
 		return 1;
 	}
 	if (strncmp(cmd, "models", cmdlen) == 0 && cmdlen == 6) {
 		const char *endpoint = E.ai_endpoint;
+#ifdef HAKO_WASM
+		if (E.ai_provider_type == AI_PROVIDER_MITHRAEUM) {
+			/* the weights are the host's (the hako app): it names them, fresh each time */
+			static char have[HK_MODELS_MAX][96];
+			int hn = hkModelsLive(have, HK_MODELS_MAX, 1, NULL);
+			if (hn <= 0) {
+				aiAddHistory(data, "no local models here. in the hako app: :pull hako-sho, or the folder pill, local model");
+				return 1;
+			}
+			aiAddHistory(data, "local models in this app:");
+			for (int i = 0; i < hn; i++)
+				aiSayf(data, "  %s %s", E.ai_model && !strcmp(E.ai_model, have[i]) ? "◎" : " ", have[i]);
+			aiAddHistory(data, ":model <name> to select.");
+			return 1;
+		}
+#endif
 		if (E.ai_provider_type == AI_PROVIDER_MITHRAEUM) {
 			const char *home = getenv("HOME"); if (!home) home = ".";
 			char mdir[1024];
@@ -18228,6 +18796,7 @@ static int hkHandleSlashCmd(aiData *data, const char *prompt) {
 	if (strncmp(cmd, "compact", cmdlen) == 0 && cmdlen == 7) {
 		int before = hkContextPercent(data);
 		int folded = hkCompactHistory(data);
+		if (folded > 0) data->compact_pct = hkContextPercent(data);
 		if (folded > 0)
 			aiSayf(data, "folded %d messages: context %d%% -> %d%%",
 			       folded, before, hkContextPercent(data));
@@ -18392,6 +18961,10 @@ static int hkHandleSlashCmd(aiData *data, const char *prompt) {
 		hkLoadHistoryTail(data, AI_HISTORY_MAX, 40);
 		hkReplayTranscript(data);
 		aiSayf(data, "resumed: %s", E.session_id);   /* after: said first, it was logged into the chat and shown again from it */
+		/* studio: what a page replays when it connects again starts here, at this chat's
+		   history mark, so a phone back from sleep draws the chat whole; it replayed only
+		   what came after, its earlier lines gone (12-05) */
+		if (E.serve_mode) { hkServeRingReset(); clPipeEmitHistory(); }
 		return 1;
 	}
 	if (strncmp(cmd, "session", cmdlen) == 0 && cmdlen == 7) {
@@ -18399,6 +18972,7 @@ static int hkHandleSlashCmd(aiData *data, const char *prompt) {
 			hkSessionFresh(data);
 			hkSaveSession();
 			aiSayf(data, "new session: %s", E.session_id);
+			if (E.serve_mode) hkServeRingReset();      /* a page connecting again replays none of the old chat */
 			return 1;
 		}
 		aiSayf(data, "id:      %s", E.session_id ? E.session_id : "(none)");
@@ -20906,12 +21480,26 @@ static int clOAuthAnthropic(aiData *data) {
 	return rc;
 }
 
+/* The sign-in link's state is its own PKCE verifier (clOAuthAnthropic), so the pasted
+   <code>#<state> says which sign-in made the code. A code from an older link (signing in
+   again, the link opened on another device from a clipboard that had not caught up) was
+   sent with this attempt's verifier and refused: "Code challenge failed" (12-05, the user
+   on an iPad). Its own verifier is the one that matches; a state that is no verifier
+   (RFC 7636: 43-128 of A-Z a-z 0-9 - . _ ~) leaves this attempt's. */
+static const char *hkOAuthVerifierFor(const char *state, const char *verifier) {
+	size_t n = state ? strlen(state) : 0;
+	if (n < 43 || n > 128) return verifier;
+	if (strspn(state, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~") != n) return verifier;
+	return state;
+}
+
 static int clOAuthAnthropicExchange(aiData *data, char *paste, const char *verifier,
                                     const char *client_id) {
 	char *hash = strchr(paste, '#');
 	const char *code, *state;
 	if (hash) { *hash = '\0'; code = paste; state = hash + 1; }
 	else      { code = paste; state = verifier; }
+	verifier = hkOAuthVerifierFor(state, verifier);
 
 	char body[3072];
 	snprintf(body, sizeof(body),
@@ -21620,8 +22208,9 @@ relayout:
 
 		/* Nothing moved and nothing filtered: do not repaint. A keypress at
 		   the end of the list should be visibly inert, not a flicker. */
-		long now_sig = ((long)vpos * 1000003L) ^ ((long)top * 1009L) ^ ((long)nv * 17L)
-		             ^ ((long)flen * 3L) ^ (long)filtering;
+		long now_sig = (long)((((unsigned long)vpos * 1000003UL) ^ ((unsigned long)top * 1009UL)
+		             ^ ((unsigned long)nv * 17UL) ^ ((unsigned long)flen * 3UL) ^ (unsigned long)filtering)
+		             & (unsigned long)LONG_MAX);    /* never -1, the repaint mark; no signed overflow on a 32-bit long */
 		if (sig == now_sig) goto read_key;
 		sig = now_sig;
 
@@ -21980,9 +22569,8 @@ static int clSessionNewer(const void *a, const void *b) {
 
 /* The newest `max` chats of this folder, newest first: a long history still
    lists its latest, not whichever files readdir happened to give first. */
-static int clEnumerateSessions(clSessionInfo *out, int max) {
-	char pdir[PATH_MAX];
-	if (!hkProjectStateDir(pdir, sizeof(pdir))) return 0;
+/* A folder's chats, newest first, from its state directory (~/.hako/projects/<enc>). */
+static int clEnumerateSessionsIn(const char *pdir, clSessionInfo *out, int max) {
 	char sdir[PATH_MAX + 16];
 	snprintf(sdir, sizeof(sdir), "%s/sessions", pdir);
 	DIR *d = opendir(sdir);
@@ -22049,6 +22637,12 @@ static int clEnumerateSessions(clSessionInfo *out, int max) {
 	closedir(d);
 	qsort(out, (size_t)n, sizeof(*out), clSessionNewer);
 	return n;
+}
+
+static int clEnumerateSessions(clSessionInfo *out, int max) {
+	char pdir[PATH_MAX];
+	if (!hkProjectStateDir(pdir, sizeof(pdir))) return 0;
+	return clEnumerateSessionsIn(pdir, out, max);
 }
 
 /* "hey there my dude" → "hey there my…": up to `max` cells, cut on a word
@@ -22551,11 +23145,39 @@ static int hkSlashRefusedRemote(const char *cmd) {
 	return 0;
 }
 
+/* A chat picked back up (hako --serve starting, a folder opened) has rows no page has
+   seen: this mark says which chat and how many of its rows, at the point in the stream
+   where they belong, and studio draws them there from /api/history. The page came up
+   empty over a chat that went on (12-05). Studio only: hake's pane reads its replay. */
+static void clPipeEmitHistory(void) {
+	if (!E.serve_mode || !E.session_resumed || !E.session_id || !*E.session_id) return;
+	char path[PATH_MAX];
+	hkSessionLogPath(path, sizeof path);
+	long len = 0;
+	char *buf = path[0] ? hk_fs_read(path, 64L << 20, &len) : NULL;
+	if (!buf) return;
+	int rows = 0;
+	for (char *p = buf; *p; ) {                          /* the rows /api/history sends: lines with a role */
+		char *nl = strchr(p, '\n');
+		if (nl) *nl = '\0';
+		if (strstr(p, "\"role\"")) rows++;
+		if (!nl) break;
+		p = nl + 1;
+	}
+	free(buf);
+	if (!rows) return;
+	char esc[96], line[192];
+	clPipeEscape(E.session_id, esc, (int)sizeof esc);
+	snprintf(line, sizeof line, "{\"type\":\"history\",\"session\":\"%s\",\"rows\":%d}", esc, rows);
+	clPipeEmitRaw(line);
+}
+
 static void clPipeBegin(aiData *data) {
 	hkRcProjectLoad(data);
 	static int upd;
 	if (!upd++) hkUpdateCheckStart();
 	clPipeEmitInit();
+	clPipeEmitHistory();
 	if (E.session_resumed && data->history_count == 0)
 		hkLoadHistoryTail(data, 40, 40);
 	hkPromptInvalidate();
@@ -22640,6 +23262,7 @@ static int clPipeHandleLine(aiData *data, const char *line) {
 		}
 	} else if (strcmp(type, "open") == 0) {
 		char *dir = hkExtractJsonString(line, "dir");
+		char *chat = hkExtractJsonString(line, "chat");
 		if (dir && *dir && chdir(dir) != 0) {
 			clPipeEmitMsg("system", "cannot open that folder");
 		} else {
@@ -22648,11 +23271,19 @@ static int clPipeHandleLine(aiData *data, const char *line) {
 			clRcApplyAll(0);
 			aiClearHistory(data);
 			hkLoadSession();
+			if (chat && *chat && !strchr(chat, '/') && !strstr(chat, "..")) {   /* that chat, as :resume opens one */
+				free(E.session_id);
+				E.session_id = strdup(chat);
+				E.session_resumed = 1;
+				E.session_started = hk_time_unix();
+				hkSaveSession();
+			}
 			clCredsRestoreFor(hkProviderLabel());
 			hkHealEndpoint();
 			clPipeBegin(data);
 		}
 		free(dir);
+		free(chat);
 		clPipeEmitDone(NULL);
 	} else if (strcmp(type, "quiet") == 0) {          /* POST /api/cmd: :name, :mode, :session new... out of the chat */
 		char *cmd = hkExtractJsonString(line, "cmd");
@@ -22711,6 +23342,7 @@ static int clPipeMode(aiData *data) {
 
 #ifdef HAKO_WASM
 static void hkServePush(const char *json) { (void)json; }
+static void hkServeRingReset(void) { }
 static void hkSteerRequeue(void) { free(hkSteerTake(1)); }
 static int hkServeAnswer(char *out, size_t cap) { (void)out; (void)cap; return -1; }
 static int hkServeInput(const char *prompt, int hidden, char *out, size_t cap) {
@@ -22853,6 +23485,8 @@ static void hsRingReset(void) {
 	pthread_cond_broadcast(&HS.ring_cond);
 	pthread_mutex_unlock(&HS.ring_lock);
 }
+
+static void hkServeRingReset(void) { hsRingReset(); }
 
 
 static void hsQueuePush(const char *json) {
@@ -23158,19 +23792,22 @@ static void hsPrintLanUrls(void) {
 #endif
 }
 
-static int hsSessionPath(const char *sid, const char *ext, char *out, size_t cap) {
+static int hsSessionPathIn(const char *pdir, const char *sid, const char *ext, char *out, size_t cap) {
 	if (!sid || !*sid || strchr(sid, '/') || strstr(sid, "..")) return 0;
+	return hkFmtFits(out, cap, "%s/sessions/%s%s", pdir, sid, ext);
+}
+
+static int hsSessionPath(const char *sid, const char *ext, char *out, size_t cap) {
 	char pdir[PATH_MAX];
 	if (!hkProjectStateDir(pdir, sizeof(pdir))) return 0;
-	snprintf(out, cap, "%s/sessions/%s%s", pdir, sid, ext);
-	return 1;
+	return hsSessionPathIn(pdir, sid, ext, out, cap);
 }
 
 /* A chat's sidecars hold one line: .title its name, .mark "pinned" or "archived". */
-static void hsSessionLine(const char *sid, const char *ext, const char *fallback, char *out, size_t cap) {
+static void hsSessionLineIn(const char *pdir, const char *sid, const char *ext, const char *fallback, char *out, size_t cap) {
 	snprintf(out, cap, "%s", fallback ? fallback : "");
 	char path[PATH_MAX + 64];
-	if (!hsSessionPath(sid, ext, path, sizeof(path))) return;
+	if (!hsSessionPathIn(pdir, sid, ext, path, sizeof(path))) return;
 	FILE *f = fopen(path, "r");
 	if (!f) return;
 	char line[256];
@@ -23180,6 +23817,12 @@ static void hsSessionLine(const char *sid, const char *ext, const char *fallback
 		if (l) hkCatf(out, 0, cap, "%s", line);
 	}
 	fclose(f);
+}
+
+static void hsSessionLine(const char *sid, const char *ext, const char *fallback, char *out, size_t cap) {
+	char pdir[PATH_MAX];
+	if (!hkProjectStateDir(pdir, sizeof(pdir))) { snprintf(out, cap, "%s", fallback ? fallback : ""); return; }
+	hsSessionLineIn(pdir, sid, ext, fallback, out, cap);
 }
 
 /* "" removes the sidecar. Control bytes become spaces, so it stays one line. */
@@ -23226,6 +23869,122 @@ static void hsServeSessions(int fd) {
 	hsPut(&b, "]}");
 	hsSendJson(fd, b.buf ? b.buf : "{\"sessions\":[]}");
 	free(b.buf);
+	free(info);
+}
+
+/* A folder from hako's name for it (~/.hako/projects/<this>): each / became -, so a -
+   may have been either. The reading whose folders exist, a / tried first at each -
+   (/x/hako, then /x/hako-code). 0 when none does (the folder is gone, or Windows,
+   whose names keep a drive). */
+#ifndef _WIN32
+static int hkFolderWalk(char *buf, size_t len, const char *rest, size_t cap, int *budget) {
+	if (--*budget < 0) return 0;
+	for (const char *e = rest; ; e++) {
+		if (*e != '-' && *e) continue;
+		size_t clen = (size_t)(e - rest);
+		if (clen && len + 1 + clen < cap) {
+			buf[len] = '/'; memcpy(buf + len + 1, rest, clen); buf[len + 1 + clen] = '\0';
+			struct stat st;
+			if (stat(buf, &st) == 0 && S_ISDIR(st.st_mode)
+			    && (!*e || hkFolderWalk(buf, len + 1 + clen, e + 1, cap, budget))) return 1;
+			buf[len] = '\0';
+		}
+		if (!*e) return 0;
+	}
+}
+#endif
+
+static int hkProjectFolderOf(const char *key, char *out, size_t cap) {
+#ifdef _WIN32
+	(void)key; (void)out; (void)cap;
+	return 0;
+#else
+	if (!key || key[0] != '-' || !key[1] || cap < 2) return 0;
+	int budget = 2000;
+	out[0] = '\0';
+	return hkFolderWalk(out, 0, key + 1, cap, &budget);
+#endif
+}
+
+/* GET /api/sessions?all=1: every folder's chats, the folder hako is in first, then the
+   folder with the newest chat (12-05, the user: "a way for people to see all active
+   chats everywhere they've started one"). A folder that is gone keeps its chats under
+   its name, with no path to open. */
+static void hsServeSessionsAll(int fd) {
+	enum { HS_ALL_FOLDERS = 64, HS_ALL_CHATS = 64 };
+	char home[512], projects[640], cwd[PATH_MAX], here[PATH_MAX];
+	hkClawDirPath(home, sizeof home);
+	snprintf(projects, sizeof projects, "%s/projects", home);
+	if (!getcwd(cwd, sizeof cwd)) cwd[0] = '\0';
+	if (!hkEncodeCwd(here, sizeof here)) here[0] = '\0';
+	struct { char *json; long newest; int here; } *f = calloc(HS_ALL_FOLDERS, sizeof(*f));
+	clSessionInfo *info = calloc(HS_ALL_CHATS, sizeof(*info));
+	int nf = 0;
+	DIR *d = f && info && home[0] ? opendir(projects) : NULL;
+	struct dirent *e;
+	while (d && (e = readdir(d))) {
+		if (e->d_name[0] == '.') continue;
+		char pdir[PATH_MAX];
+		if (!hkFmtFits(pdir, sizeof pdir, "%s/%s", projects, e->d_name)) continue;
+		int n = clEnumerateSessionsIn(pdir, info, HS_ALL_CHATS);
+		if (n <= 0) continue;
+		int at = nf;
+		if (nf == HS_ALL_FOLDERS) {                    /* full: the folder with the oldest newest chat goes, never this one */
+			at = -1;
+			for (int k = 0; k < nf; k++) if (!f[k].here && (at < 0 || f[k].newest < f[at].newest)) at = k;
+			if (at < 0 || (info[0].last <= f[at].newest && strcmp(e->d_name, here))) continue;
+			free(f[at].json); f[at].json = NULL;
+		} else nf++;
+		char dir[PATH_MAX];
+		int is_here = !strcmp(e->d_name, here);
+		if (is_here) snprintf(dir, sizeof dir, "%s", cwd);
+		else if (!hkProjectFolderOf(e->d_name, dir, sizeof dir)) dir[0] = '\0';
+		const char *name = dir[0] ? strrchr(dir, '/') : strrchr(e->d_name, '-');
+		name = name && name[1] ? name + 1 : (dir[0] ? dir : e->d_name);
+		hsBuf b = {0};
+		hsPut(&b, "{\"dir\":\"");
+		hsPutEsc(&b, dir);
+		hsPut(&b, "\",\"name\":\"");
+		hsPutEsc(&b, name);
+		hsPutFmt(&b, "\",\"here\":%s,\"chats\":[", is_here ? "true" : "false");
+		for (int i = 0; i < n; i++) {
+			char title[200], mark[16];
+			if (info[i].name[0]) snprintf(title, sizeof title, "%s", info[i].name);
+			else hsSessionLineIn(pdir, info[i].id, ".title", info[i].first, title, sizeof title);
+			hsSessionLineIn(pdir, info[i].id, ".mark", "", mark, sizeof mark);
+			hsPut(&b, i ? ",{\"id\":\"" : "{\"id\":\"");
+			hsPutEsc(&b, info[i].id);
+			hsPut(&b, "\",\"title\":\"");
+			hsPutEsc(&b, title);
+			hsPutFmt(&b, "\",\"mtime\":%ld,\"turns\":%d", info[i].last, info[i].count);
+			if (!strcmp(mark, "pinned") || !strcmp(mark, "archived")) hsPutFmt(&b, ",\"mark\":\"%s\"", mark);
+			hsPut(&b, "}");
+		}
+		hsPut(&b, "]}");
+		f[at].json = b.buf; f[at].newest = info[0].last; f[at].here = is_here;
+	}
+	if (d) closedir(d);
+	for (int i = 1; i < nf; i++)                         /* here first, then newest first */
+		for (int k = i; k > 0 && (f[k].here > f[k-1].here || (f[k].here == f[k-1].here && f[k].newest > f[k-1].newest)); k--) {
+			char *j = f[k].json; long w = f[k].newest; int h = f[k].here;
+			f[k].json = f[k-1].json; f[k].newest = f[k-1].newest; f[k].here = f[k-1].here;
+			f[k-1].json = j; f[k-1].newest = w; f[k-1].here = h;
+		}
+	hsBuf out = {0};
+	hsPut(&out, "{\"dir\":\"");
+	hsPutEsc(&out, cwd);
+	hsPut(&out, "\",\"current\":\"");
+	hsPutEsc(&out, E.session_id ? E.session_id : "");
+	hsPut(&out, "\",\"folders\":[");
+	for (int i = 0; i < nf; i++) {
+		if (i) hsPut(&out, ",");
+		if (f[i].json) hsPut(&out, f[i].json);
+		free(f[i].json);
+	}
+	hsPut(&out, "]}");
+	hsSendJson(fd, out.buf ? out.buf : "{\"folders\":[]}");
+	free(out.buf);
+	free(f);
 	free(info);
 }
 
@@ -23571,10 +24330,10 @@ static void hsServeState(int fd, const char *req) {
 	static const char *caps[] = {
 		"prompt", "slash", "approve", "input", "stop", "events", "sessions", "history",
 		"dirs", "files", "upload", "models", "providers", "places", "find", "link", "open", "rename", "delete", "mark",
-		"mkdir", "shell", "image", "cmd", "steer", NULL
+		"mkdir", "shell", "image", "cmd", "steer", "allchats", "historymark", NULL
 	};
 	for (int i = 0, n = 0; caps[i]; i++) {
-		if (hs_remote && (!strcmp(caps[i], "places") || !strcmp(caps[i], "find"))) continue;
+		if (hs_remote && (!strcmp(caps[i], "places") || !strcmp(caps[i], "find") || !strcmp(caps[i], "allchats"))) continue;
 		hsPut(&b, n++ ? ",\"" : "\"");
 		hsPut(&b, caps[i]);
 		hsPut(&b, "\"");
@@ -24594,8 +25353,8 @@ static void hsEnqueueCmd(const char *type, const char *field, const char *value)
 		hsQueuePush(line);
 		if (strcmp(type, "prompt") == 0 || strcmp(type, "slash") == 0) {
 			int bare = (strcmp(type, "slash") == 0 && esc[0] != ':' && esc[0] != '/');
-			snprintf(line, lcap, "{\"type\":\"message\",\"role\":\"user\",\"text\":\"%s%s\"}",
-			         bare ? ":" : "", esc);
+			snprintf(line, lcap, "{\"type\":\"message\",\"role\":\"user\",\"text\":\"%s%s\",\"at\":%ld}",
+			         bare ? ":" : "", esc, (long)hk_time_unix());
 			hkServePush(line);
 		}
 		free(line);
@@ -24603,8 +25362,52 @@ static void hsEnqueueCmd(const char *type, const char *field, const char *value)
 	free(esc);
 }
 
+/* A folder and a chat of its, in one command: the folder opens in that chat, so the
+   page's history mark is for it (POST /api/open with a second line). */
+static void hsEnqueueOpen(const char *dir, const char *chat) {
+#if HK_ATTACH
+	if (hsRouteToTerminal("open", dir)) return;
+#endif
+	size_t cap = strlen(dir) * 6 + 64;
+	char *esc = malloc(cap), *line = malloc(cap + 128);
+	if (esc && line) {
+		clPipeEscape(dir, esc, (int)cap);
+		snprintf(line, cap + 128, "{\"type\":\"open\",\"dir\":\"%s\",\"chat\":\"%.31s\"}", esc, chat);
+		hsQueuePush(line);
+	}
+	free(esc); free(line);
+}
+
 /* Constant-time-ish compare: a token is a secret and must not be guessable
    one character at a time. */
+/* A header's value when it is a token ([A-Za-z0-9_-], 8 to cap-1 of them), else 0.
+   name carries its "\r\n" and ":". */
+#define HS_ONCE_LEN 40
+static int hsHeaderToken(const char *req, const char *name, char *out, size_t cap) {
+	const char *end = strstr(req, "\r\n\r\n"), *h = strcasestr(req, name);
+	if (!h || (end && h > end)) return 0;
+	h += strlen(name);
+	while (*h == ' ') h++;
+	size_t n = 0;
+	while (n + 1 < cap && (isalnum((unsigned char)h[n]) || h[n] == '_' || h[n] == '-')) { out[n] = h[n]; n++; }
+	out[n] = '\0';
+	return n >= 8 && (h[n] == '\r' || h[n] == '\n' || h[n] == ' ' || !h[n]);
+}
+
+/* Seen before? Remembers the last HS_ONCE_KEEP, first come first kept. */
+#define HS_ONCE_KEEP 128
+static int hsOnceSeen(const char *id) {
+	static char seen[HS_ONCE_KEEP][HS_ONCE_LEN + 1];
+	static int next;
+	static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_lock(&mu);
+	int hit = 0;
+	for (int i = 0; i < HS_ONCE_KEEP && !hit; i++) hit = seen[i][0] && !strcmp(seen[i], id);
+	if (!hit) { snprintf(seen[next], sizeof seen[next], "%s", id); next = (next + 1) % HS_ONCE_KEEP; }
+	pthread_mutex_unlock(&mu);
+	return hit;
+}
+
 static int hsTokenEq(const char *a, const char *b, size_t n) {
 	unsigned char diff = 0;
 	for (size_t i = 0; i < n; i++) diff |= (unsigned char)(a[i] ^ b[i]);
@@ -24694,6 +25497,19 @@ static void *hsConnThread(void *arg) {
 		return NULL;
 	}
 
+	/* A page that lost its connection mid-request asks again with the same
+	   X-Hako-Once, not knowing whether the first got here: it runs once. A message
+	   sent as the phone's network dropped was lost before (12-05, the chaos test),
+	   and a second copy of an answer could have answered the next approval. */
+	if (is_post) {
+		char once[HS_ONCE_LEN + 1];
+		if (hsHeaderToken(req, "\r\nX-Hako-Once:", once, sizeof once) && hsOnceSeen(once)) {
+			hsSendJson(fd, "{\"ok\":true,\"again\":true}");
+			hs_close(fd);
+			return NULL;
+		}
+	}
+
 	if (!strncmp(req, "GET / ", 6) || !strncmp(req, "GET /index.html", 15)) {
 		hsServeIndex(fd, req);
 	} else if (!strncmp(req, "GET /icon-180.png", 17) || !strncmp(req, "GET /apple-touch-icon", 21)
@@ -24780,7 +25596,10 @@ static void *hsConnThread(void *arg) {
 	} else if (!strncmp(req, "GET /api/state", 14)) {
 		hsServeState(fd, req);
 	} else if (!strncmp(req, "GET /api/sessions", 17)) {
-		hsServeSessions(fd);
+		char all[8] = "";
+		hsQueryParam(req, "all", all, sizeof all);
+		if (all[0] && !hs_remote) hsServeSessionsAll(fd);   /* a remote device keeps to the folder it was shared */
+		else hsServeSessions(fd);
 #if HK_ATTACH
 	} else if (!strncmp(req, "GET /api/agents", 15)) {
 		hsServeAgents(fd);
@@ -24871,12 +25690,18 @@ static void *hsConnThread(void *arg) {
 		hsSendOk(fd, 1);
 	} else if (!strncmp(req, "POST /api/open", 14) || !strncmp(req, "POST /api/restart", 17)) {
 		char *body = hsReadBody(fd, req, used);
-		if (!hsInRoot(body ? body : "")) {
+		/* a second line names a chat of that folder to open in it (studio's list of every
+		   folder's chats): hex and word characters only, or nothing opens */
+		char *chat = body ? strchr(body, '\n') : NULL;
+		if (chat) *chat++ = '\0';
+		int chat_ok = !chat || (*chat && strlen(chat) < 32 && strspn(chat, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-") == strlen(chat));
+		if (!chat_ok || !hsInRoot(body ? body : "")) {
 			free(body);
 			hsSendOk(fd, 0);
 		} else {
 			hsRingReset();
-			hsEnqueueCmd("open", "dir", body ? body : "");
+			if (chat) hsEnqueueOpen(body, chat);
+			else hsEnqueueCmd("open", "dir", body ? body : "");
 			free(body);
 			hsSendOk(fd, 1);
 		}
@@ -26083,7 +26908,7 @@ static void hkBootMark(const char *phase) {
 }
 
 static void hkRestoreTerm(void) {
-	hkStatus("clear", NULL);         /* a fatal path too: Rex would keep showing "working" */
+	hkStatus("clear", NULL, NULL);   /* a fatal path too: Rex would keep showing "working" */
 	cl_frame_depth = 0;              /* never exit holding the paint or a hidden cursor (no unlock: maybe not ours) */
 	clFrameSeq(0);
 	clBarTeardown();
@@ -26116,7 +26941,7 @@ static void clTurn(aiData *data, const char *line, int logged, const char *promp
 	data->current_response = NULL;
 #endif
 	hkVoiceStop();                               /* a new turn ends the last one's reading */
-	hkStatus("working", NULL);
+	hkStatus("working", NULL, NULL);
 	aiWorkerSend(data);
 	clComposeWhileBusy(data, prompt);
 	clWaitWorker(data);
@@ -26125,7 +26950,10 @@ static void clTurn(aiData *data, const char *line, int logged, const char *promp
 		if (left && hk_queue_n < HK_QUEUE_MAX) hk_queue[hk_queue_n++] = left;
 		else free(left);
 	}
-	hkStatus(E.interrupt ? "idle" : "done", NULL);
+	if (!E.interrupt && hk_last_error[0] && strncmp(hk_last_error, "(interrupted", 12))
+		hkStatus("error", NULL, hk_last_error);       /* failed and stopped: Rex marks it, with why */
+	else
+		hkStatus(E.interrupt ? "idle" : "done", NULL, NULL);
 	hkVoiceAfterTurn(data);
 	if (E.interrupt) {
 		E.interrupt = 0;
@@ -26559,7 +27387,7 @@ int main(int argc, char **argv) {
 		fflush(stdout);
 		hk_status_on = isatty(STDOUT_FILENO) && !E.output_json
 		               && hkStatusWanted(getenv("HAKO_STATUS"), getenv("TERM_PROGRAM"), getenv("TERM"));
-		hkStatus("idle", NULL);
+		hkStatus("idle", NULL, NULL);
 		rc = clRepl(&G_AI);
 		printf("\x1b]0;\x07");
 		fflush(stdout);
