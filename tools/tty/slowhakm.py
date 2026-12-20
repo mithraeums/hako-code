@@ -8,6 +8,10 @@ what it has, here nothing), the process lives on, and the flag clears when the
 next header arrives. Without it SIGUSR1 kills it, as it does an older engine.
 With HAKO_FAKE_STOP each start appends "spawn <pid>" to $FAKE_LOG."""
 import sys, os, time, signal
+if "--version" in sys.argv[1:]:                # how hakm says its frame wire (FAKE_WIRE=none: an engine from before)
+    w = os.environ.get("FAKE_WIRE", "1")
+    print("hakm v0.0.0-fake%s (build fake)" % ("" if w == "none" else " wire " + w))
+    sys.exit(0)
 inp, out = sys.stdin.buffer, sys.stdout.buffer
 delay = float(os.environ.get("HAKO_FAKE_DELAY", "8"))
 stoppable = os.environ.get("HAKO_FAKE_STOP") == "1"

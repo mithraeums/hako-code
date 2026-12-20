@@ -108,16 +108,16 @@ jobs:
             make
             zip
 
-      # Windows: cloud providers work. Local `:provider mithraeum` needs the hakm
-      # engine binary, which uses POSIX mmap (sys/mman.h) MinGW lacks — so no
-      # Windows hakm build ships from mithraeums/hako until an mmap shim lands.
-      - name: Build (windows — cloud only)
+      # Windows: the engine ships its own hakm.exe (mithraeums/hako, install.ps1
+      # there), found in %USERPROFILE%\.hako\bin like the rest
+      - name: Build (windows)
         if: matrix.platform == 'windows'
         shell: msys2 {0}
         run: |
           export PATH=/mingw64/bin:$PATH
           make RELEASE=1 WEB=1 CC=gcc
           ./hako.exe --version
+          sh tools/win-dlls.sh hako.exe
           mkdir -p ${{ matrix.staging }}
           cp hako.exe README.md LICENSE ${{ matrix.staging }}/
           [ -f icon/hako.ico ] && cp icon/hako.ico ${{ matrix.staging }}/ || true
@@ -139,6 +139,10 @@ jobs:
           $env:USERPROFILE = $h
           $srv = Start-Process python -ArgumentList "tools/tty/fakeanthropic.py", "18911", (Join-Path $env:RUNNER_TEMP "anth.log") -PassThru
           Start-Sleep -Seconds 2
+          # stock Windows' PATH (curl.exe is in system32): the runner's has Git's
+          # libwinpthread-1.dll, which hid that every release hako.exe died on a
+          # clean Windows for want of it (12-10)
+          $env:Path = "$env:SystemRoot\system32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
           $out = (& .\hako.exe -p "hello there" --output-format json) -join "`n"
           Stop-Process -Id $srv.Id
           Write-Output $out

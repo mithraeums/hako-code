@@ -24,7 +24,7 @@
  *   REPL + main
  */
 
-#define HAKO_VERSION "0.4.7"
+#define HAKO_VERSION "0.4.8"
 
 #define HAKO_COPILOT_EDITOR_VER   "vscode/1.95.0"
 #define HAKO_COPILOT_PLUGIN_VER   "copilot-chat/0.22.0"
@@ -156,6 +156,21 @@ static int hkWinRename(const char *from, const char *to) {
 #endif
 #endif
 #include <pthread.h>
+
+#if !defined(_WIN32) && !defined(HAKO_WASM)
+/* Keys typed while hako asks the terminal its colors are read in the asking (clTermBgProbe).
+   They wait here, and every read of stdin takes them first, in order: as Windows' console
+   queue does (hkWinRead). Before, the asking threw them away. */
+static char cl_ahead[1024];
+static int cl_ahead_i, cl_ahead_n;
+static ssize_t hkTtyRead(int fd, void *buf, size_t n) {
+	if (fd != STDIN_FILENO || cl_ahead_i >= cl_ahead_n || !n) return read(fd, buf, n);
+	size_t k = 0;
+	while (k < n && cl_ahead_i < cl_ahead_n) ((char *)buf)[k++] = cl_ahead[cl_ahead_i++];
+	return (ssize_t)k;
+}
+#define read(fd, buf, n) hkTtyRead(fd, buf, n)
+#endif
 
 #define AI_HISTORY_MAX 1000
 
@@ -315,6 +330,7 @@ enum aiProviderType {
 #define HK_IS_OLLAMA_WIRE(t) ((t) == AI_PROVIDER_OLLAMA || (t) == AI_PROVIDER_MITHRAEUM)
 
 #define HK_ROLE_SYSTEM 0
+#define HK_REMOTE_NOTE "remote: the next line came from a remote device"   /* in the chat log before a phone's line */
 #define HK_ROLE_USER   1
 #define HK_ROLE_AI     2
 
@@ -2973,6 +2989,7 @@ static const char *hk_theme_pick[64];     /* what the theme picker lists, for it
 static int clPopupSelect(const char *title, const char **items, int n, int cur, clPopupPreview preview);
 static const char *hkProviderName(enum aiProviderType t);
 static const char *hkProviderLabel(void);
+static const char *hkPlayMark(void);
 static enum aiProviderType hkParseProvider(const char *s);
 static const char *hkProviderDefaultEndpoint(const char *s);
 static void hkApplyProviderAlias(const char *val);
@@ -2980,6 +2997,7 @@ static int hkProjectTrusted(void);
 static int hkGrantProjectTrust(void);
 static void hkSaveSession(void);
 static int clOwnPath(char *out, size_t cap);
+static const char *hkInstalledBy(const char *self);
 static char *hkToolDelegate(const char *input_json);
 static void hkLoadSession(void);
 static void hkGenSessionId(void);
@@ -3488,17 +3506,17 @@ static void clBarShowRaw(aiData *data) {
 	}
 	char left[256];
 	if (cols >= 64)
-		snprintf(left, sizeof(left), "  %s\xE2\x96\xB6\xE2\x96\xB6 %s mode%s %s(shift+tab)%s  %s%s \xC2\xB7 %s \xC2\xB7 t%d%s%s",
-		         mode_c, mode_s, ANSI_RESET, TH_META, ANSI_RESET,
+		snprintf(left, sizeof(left), "  %s%s %s mode%s %s(shift+tab)%s  %s%s \xC2\xB7 %s \xC2\xB7 t%d%s%s",
+		         mode_c, hkPlayMark(), mode_s, ANSI_RESET, TH_META, ANSI_RESET,
 		         TH_ACCENT, hkProviderLabel(), model,
 		         data ? E.session_turn_count : 0, TH_META, verb);
 	else if (cols >= 44)
-		snprintf(left, sizeof(left), "  %s\xE2\x96\xB6\xE2\x96\xB6 %s%s  %s%s \xC2\xB7 t%d%s%s",
-		         mode_c, mode_s, ANSI_RESET, TH_ACCENT, model,
+		snprintf(left, sizeof(left), "  %s%s %s%s  %s%s \xC2\xB7 t%d%s%s",
+		         mode_c, hkPlayMark(), mode_s, ANSI_RESET, TH_ACCENT, model,
 		         data ? E.session_turn_count : 0, TH_META, verb);
 	else
-		snprintf(left, sizeof(left), "  %s\xE2\x96\xB6\xE2\x96\xB6 %s%s %s%s%s%s",
-		         mode_c, mode_s, ANSI_RESET, TH_ACCENT, model, TH_META, hk_queue_n > 0 ? verb : "");
+		snprintf(left, sizeof(left), "  %s%s %s%s %s%s%s%s",
+		         mode_c, hkPlayMark(), mode_s, ANSI_RESET, TH_ACCENT, model, TH_META, hk_queue_n > 0 ? verb : "");
 	if (marks[0]) {
 		char both[256];
 		hkCatf(both, 0, sizeof both, "%s%s%s", marks, right[0] ? "  " : "", right);
@@ -4292,6 +4310,20 @@ static void hkJsonEscapeInto(const char *s, char *out, int cap) {
 	out[j] = '\0';
 }
 
+/* The body of a JSON string, escapes undone. \uXXXX becomes UTF-8 (a surrogate pair one
+   character, a lone half U+FFFD); \u0000 and a broken \u stay as written, since a C string
+   cannot hold NUL. Never longer than the input: an escape is at least as long as its bytes */
+static int hkHex4(const char *p) {     /* four hex digits, or -1 */
+	int v = 0;
+	for (int k = 0; k < 4; k++) {
+		int c = (unsigned char)p[k];
+		int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+		if (d < 0) return -1;
+		v = v << 4 | d;
+	}
+	return v;
+}
+
 static char *hkJsonUnescape(const char *s, int len) {
 	char *out = malloc(len + 1);
 	if (!out) return NULL;
@@ -4303,9 +4335,27 @@ static char *hkJsonUnescape(const char *s, int len) {
 			case 'n': out[j++] = '\n'; break;
 			case 'r': out[j++] = '\r'; break;
 			case 't': out[j++] = '\t'; break;
+			case 'b': out[j++] = '\b'; break;
+			case 'f': out[j++] = '\f'; break;
 			case '"': out[j++] = '"'; break;
 			case '\\': out[j++] = '\\'; break;
 			case '/': out[j++] = '/'; break;
+			case 'u': {
+				int v = i + 4 < len ? hkHex4(s + i + 1) : -1, lo;
+				if (v <= 0) { out[j++] = '\\'; out[j++] = 'u'; break; }
+				unsigned cp = (unsigned)v;
+				i += 4;
+				if (cp >= 0xD800 && cp < 0xDC00 && i + 6 < len && s[i + 1] == '\\' && s[i + 2] == 'u'
+				    && (lo = hkHex4(s + i + 3)) >= 0xDC00 && lo < 0xE000) {
+					cp = 0x10000 + ((cp - 0xD800) << 10) + ((unsigned)lo - 0xDC00);
+					i += 6;
+				} else if (cp >= 0xD800 && cp < 0xE000) cp = 0xFFFD;
+				if (cp < 0x80) out[j++] = (char)cp;
+				else if (cp < 0x800) { out[j++] = (char)(0xC0 | cp >> 6); out[j++] = (char)(0x80 | (cp & 0x3F)); }
+				else if (cp < 0x10000) { out[j++] = (char)(0xE0 | cp >> 12); out[j++] = (char)(0x80 | ((cp >> 6) & 0x3F)); out[j++] = (char)(0x80 | (cp & 0x3F)); }
+				else { out[j++] = (char)(0xF0 | cp >> 18); out[j++] = (char)(0x80 | ((cp >> 12) & 0x3F)); out[j++] = (char)(0x80 | ((cp >> 6) & 0x3F)); out[j++] = (char)(0x80 | (cp & 0x3F)); }
+				break;
+			}
 			default: out[j++] = s[i]; break;
 			}
 		} else out[j++] = s[i];
@@ -4579,6 +4629,8 @@ static void hkUpdateUsage(aiData *data, const char *resp) {
 	   prompt caching is doing anything, so :usage has to be able to show them. */
 	int cw = hkExtractJsonInt(resp, "cache_creation_input_tokens");
 	int cr = hkExtractJsonInt(resp, "cache_read_input_tokens");
+	if (cw < 0) cw = hkExtractJsonInt(resp, "cache_write_tokens");      /* a router, on the OpenAI wire */
+	if (cr < 0) cr = hkExtractJsonInt(resp, "cached_tokens");
 	if (cw > 0) data->total_cache_write += cw;
 	if (cr > 0) data->total_cache_read  += cr;
 }
@@ -5492,6 +5544,14 @@ static enum aiProviderType hkParseProvider(const char *s) {
 	return AI_PROVIDER_NONE;
 }
 
+/* GitHub Models moved to models.github.ai: its old host, models.inference.ai.azure.com, is gone
+   (NXDOMAIN 12-20), and a login saved with it is read as the new one */
+#define HAKO_GHMODELS_ENDPOINT    "https://models.github.ai/inference"
+#define HAKO_GHMODELS_CATALOG     "https://models.github.ai/catalog/models"
+static int hkIsGhModels(const char *ep) {
+	return ep && (strstr(ep, "models.github.ai") || strstr(ep, "models.inference.ai.azure.com"));
+}
+
 static const char *hkProviderDefaultEndpoint(const char *s) {
 	/* Same "-api" tolerance as the parser: the endpoint is the provider's, the
 	   suffix only says how you authenticate to it. */
@@ -5519,7 +5579,7 @@ static const char *hkProviderDefaultEndpoint(const char *s) {
 	if (strcmp(s, "github-copilot") == 0 || strcmp(s, "copilot") == 0)
 		return "https://api.githubcopilot.com";
 	if (strcmp(s, "github-models") == 0 || strcmp(s, "ghmodels") == 0)
-		return "https://models.inference.ai.azure.com";
+		return HAKO_GHMODELS_ENDPOINT;
 	if (strcmp(s, "chatgpt") == 0 || strcmp(s, "codex") == 0)
 		return "https://chatgpt.com/backend-api/codex";
 	return NULL;
@@ -5546,7 +5606,7 @@ static const struct {
 	{ "mistral",       "mistral-medium-latest",     "mistral"  },
 	{ "cerebras",      "gpt-oss-120b",              NULL       },
 	{ "xai",           "grok-4.7",                  "grok"     },
-	{ "github-models", "gpt-4.1-mini",              NULL       },
+	{ "github-models", "openai/gpt-4.1-mini",       NULL       },
 	{ "copilot",       "gpt-4.1",                   NULL       },
 	{ "chatgpt",       "gpt-6-luna",                "gpt"      },
 	{ "openrouter",    NULL,                        NULL       },
@@ -7889,6 +7949,7 @@ static void hkLoadHistoryTail(aiData *data, int max_msgs, int ctx_msgs) {
 				}
 				unsigned char r = (rtag == 'u') ? HK_ROLE_USER
 					: (rtag == 'a') ? HK_ROLE_AI : HK_ROLE_SYSTEM;
+				if (r == HK_ROLE_SYSTEM && !strcmp(text, HK_REMOTE_NOTE)) { free(text); continue; }   /* a record, not a note */
 				if (show && data->history_count < AI_HISTORY_MAX) {
 					data->history[data->history_count] = strdup(text);
 					data->history_role[data->history_count] = r;
@@ -8507,15 +8568,24 @@ static int hkBuildPrompt(aiData *data) {
 }
 
 
+/* A page and the Rei pane draw text, not a terminal: a color code is left out, and any other
+   control byte goes as \u00XX (raw, JSON.parse refused the whole event: 12-07, :color's note) */
 static void clPipeEscape(const char *src, char *dst, int dsz) {
+	static const char hx[] = "0123456789abcdef";
 	int d = 0;
 	for (const char *p = src; *p && d < dsz - 2; p++) {
 		unsigned char c = (unsigned char)*p;
+		if (c == 0x1b && p[1] == '[') {
+			const char *q = p + 2;
+			while (*q >= 0x20 && *q <= 0x3f) q++;
+			if (*q >= 0x40 && *q <= 0x7e) { p = q; continue; }
+		}
 		if      (c == '"')  { if (d < dsz-3) { dst[d++]='\\'; dst[d++]='"';  } }
 		else if (c == '\\') { if (d < dsz-3) { dst[d++]='\\'; dst[d++]='\\'; } }
 		else if (c == '\n') { if (d < dsz-3) { dst[d++]='\\'; dst[d++]='n';  } }
 		else if (c == '\r') { if (d < dsz-3) { dst[d++]='\\'; dst[d++]='r';  } }
 		else if (c == '\t') { if (d < dsz-3) { dst[d++]='\\'; dst[d++]='t';  } }
+		else if (c < 0x20)  { if (d < dsz-7) { dst[d++]='\\'; dst[d++]='u'; dst[d++]='0'; dst[d++]='0'; dst[d++]=hx[c >> 4]; dst[d++]=hx[c & 15]; } }
 		else                { dst[d++] = (char)c; }
 	}
 	dst[d] = '\0';
@@ -8574,6 +8644,7 @@ static void hsWakeDrain(void) { char d[16]; while (read(hs_wake[0], d, sizeof(d)
 
 /* Block for a key or a phone answer; 1 = the phone answered. */
 static int hkWaitKeyOrWake(void) {
+	if (cl_ahead_i < cl_ahead_n) return 0;          /* a key typed early is waiting */
 	fd_set fs;
 	FD_ZERO(&fs);
 	FD_SET(STDIN_FILENO, &fs);
@@ -9030,13 +9101,172 @@ static void clRenderMarkdownInline(const char *in, char *out, size_t cap) {
 static int cl_in_codefence = 0;
 
 /* Wrap to the terminal, keeping the gutter. */
+/* Your lines sit on a band of their own (12-13, the user: "distinguish everything a lot
+   better"). Its shade is a little of the ink over the terminal's own ground, asked once at
+   start (OSC 10/11: most terminals answer; DA1 after them is answered by all, so the wait
+   ends there), or set by term_bg in the rc (dark, light, #rrggbb, off). A terminal that does
+   not say, on a Mac: the Mac's own light or dark look, which such a terminal on auto follows
+   (Rex, 12-20). Not known at all: no band, since a dark band on a light terminal would hide
+   the text. */
+#define HK_NO_RGB 0xffffffffu
+static char cl_band[24];                  /* the band's background SGR; "" = none */
+static int cl_wrap_band;                  /* clPutWrapped2 paints its rows on the band */
+static int hk_term_bg_rc;                 /* term_bg came from the rc: never ask */
+static unsigned hk_term_bg = HK_NO_RGB, hk_term_fg = HK_NO_RGB;
+
+static void clBandFrom(unsigned bg, unsigned fg) {
+	cl_band[0] = '\0';
+	if (bg == HK_NO_RGB) return;
+	int r = (int)(bg >> 16 & 255), g = (int)(bg >> 8 & 255), b = (int)(bg & 255);
+	int dark = (r * 299 + g * 587 + b * 114) / 1000 < 128;
+	if (fg == HK_NO_RGB) fg = dark ? 0xffffffu : 0;
+	int k = dark ? 13 : 8;                /* percent of the ink over the ground */
+	r += ((int)(fg >> 16 & 255) - r) * k / 100;
+	g += ((int)(fg >> 8 & 255) - g) * k / 100;
+	b += ((int)(fg & 255) - b) * k / 100;
+	if (cl_truecolor) snprintf(cl_band, sizeof cl_band, "\x1b[48;2;%d;%d;%dm", r, g, b);
+	else              snprintf(cl_band, sizeof cl_band, "\x1b[48;5;%dm", clRgbTo256(r, g, b));
+}
+
+/* "rgb:RRRR/GGGG/BBBB" (1 to 4 hex digits a part) in a terminal's color answer */
+static int clParseOscRgb(const char *s, unsigned *out) {
+	const char *p = s ? strstr(s, "rgb:") : NULL;
+	if (!p) return 0;
+	p += 4;
+	unsigned c[3];
+	for (int i = 0; i < 3; i++) {
+		unsigned v = 0;
+		int n = 0;
+		while (n < 4 && isxdigit((unsigned char)*p)) {
+			v = v * 16 + (unsigned)(isdigit((unsigned char)*p) ? *p - '0' : tolower((unsigned char)*p) - 'a' + 10);
+			p++; n++;
+		}
+		if (!n) return 0;
+		c[i] = v * 255u / ((1u << (4 * n)) - 1u);
+		if (i < 2) { if (*p != '/') return 0; p++; }
+	}
+	*out = c[0] << 16 | c[1] << 8 | c[2];
+	return 1;
+}
+
+/* the answers a probe got: a color for 10 (ink) and 11 (ground), if the terminal gave them */
+static void clTermColorsFrom(const char *got) {
+	const char *f = strstr(got, "\x1b]10;"), *b = strstr(got, "\x1b]11;");
+	unsigned v;
+	if (f && clParseOscRgb(f, &v)) hk_term_fg = v;
+	if (b && clParseOscRgb(b, &v)) hk_term_bg = v;
+}
+
+/* term_bg=dark|light|#rrggbb|off|auto */
+static void hkTermBgSet(const char *val) {
+	hk_term_bg_rc = 1;
+	hk_term_fg = HK_NO_RGB;
+	unsigned v;
+	if (!strcmp(val, "dark")) hk_term_bg = 0x161616;
+	else if (!strcmp(val, "light")) hk_term_bg = 0xfafafa;
+	else if (val[0] == '#' && strlen(val) == 7 && sscanf(val + 1, "%6x", &v) == 1) hk_term_bg = v;
+	else if (!strcmp(val, "auto")) { hk_term_bg_rc = 0; hk_term_bg = HK_NO_RGB; }
+	else hk_term_bg = HK_NO_RGB;          /* off, none, anything else */
+	clBandFrom(hk_term_bg, hk_term_fg);
+}
+
+#if defined(__APPLE__) && !defined(HAKO_WASM)
+static int hk_term_bg_mac;                /* the ground is the Mac's look, not the terminal's word */
+static long hk_mac_look_ms;               /* when that look was last read */
+
+/* The Mac's look: 1 dark, 0 light, -1 not known. Dark is a value in the global defaults,
+   light its absence, which defaults reports with 1. */
+static int hkMacLook(void) {
+	FILE *f = popen("defaults read -g AppleInterfaceStyle </dev/null 2>/dev/null", "r");
+	if (!f) return -1;
+	char b[16] = "";
+	if (!fgets(b, sizeof b, f)) b[0] = '\0';
+	int st = pclose(f);
+	if (st == -1 || !WIFEXITED(st)) return -1;
+	if (WEXITSTATUS(st) == 0) return !strncmp(b, "Dark", 4);
+	return WEXITSTATUS(st) == 1 ? 0 : -1;
+}
+#endif
+
+/* On the Mac's look, read again when a line of yours is painted, at most every two seconds
+   (a resumed chat paints many): a terminal that turns with the Mac, at dusk, gets the new
+   shade from your next line on */
+static void clBandFollowMac(void) {
+#if defined(__APPLE__) && !defined(HAKO_WASM)
+	if (!hk_term_bg_mac) return;
+	long now = hk_time_ms();
+	if (hk_mac_look_ms && now - hk_mac_look_ms < 2000) return;
+	hk_mac_look_ms = now;
+	int dark = hkMacLook();
+	unsigned bg = dark < 0 ? HK_NO_RGB : dark ? 0x161616 : 0xfafafa;
+	if (bg != hk_term_bg) { hk_term_bg = bg; clBandFrom(hk_term_bg, hk_term_fg); }
+#endif
+}
+
+/* Once, at the start of a terminal session, before anything reads a key. A key typed in
+   that moment waits for the line reader; an answer arriving after the wait is swallowed by it. */
+static void clTermBgProbe(void) {
+#if !defined(_WIN32) && !defined(HAKO_WASM)
+	if (hk_term_bg_rc || !E.color_enabled || E.pipe_mode || E.serve_mode || E.output_json) { clBandFrom(hk_term_bg, hk_term_fg); return; }
+	if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return;
+	int raw_was = cl_raw_active;
+	if (!raw_was && clEnableRaw() != 0) return;
+	static const char q[] = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c";
+	if (write(STDOUT_FILENO, q, sizeof q - 1) < 0) {}
+	char got[sizeof cl_ahead];
+	int n = 0;
+	long end = hk_time_ms() + 400;
+	for (;;) {
+		long left = end - hk_time_ms();
+		char c;
+		/* full: the rest stays in the tty, where the line reader swallows a late answer */
+		if (n >= (int)sizeof got - 1 || left <= 0 || !clReadByteTimeout(&c, (int)left)) break;
+		got[n++] = c;
+		got[n] = '\0';
+		if (c == 'c' && strstr(got, "\x1b[?")) break;     /* DA1's answer, the last one */
+	}
+	got[n] = '\0';
+	/* The answers come out; anything else was typed meanwhile, and is read first, in order */
+	for (int i = 0; i < n; ) {
+		int k = 0;
+		if (got[i] == 0x1b && i + 4 < n && got[i + 1] == ']' && got[i + 2] == '1'
+		    && (got[i + 3] == '0' || got[i + 3] == '1') && got[i + 4] == ';') {
+			for (k = 5; i + k < n; k++) {                    /* OSC 10/11's answer, to BEL or ST */
+				if (got[i + k] == 0x07) { k++; break; }
+				if (got[i + k] == 0x1b && i + k + 1 < n && got[i + k + 1] == '\\') { k += 2; break; }
+			}
+		} else if (got[i] == 0x1b && i + 2 < n && got[i + 1] == '[' && got[i + 2] == '?') {
+			int j = 3;                                       /* DA1's: ESC [ ? digits ; c */
+			while (i + j < n && ((got[i + j] >= '0' && got[i + j] <= '9') || got[i + j] == ';')) j++;
+			if (i + j < n && got[i + j] == 'c') k = j + 1;
+		}
+		if (k) { i += k; continue; }
+		if (cl_ahead_n < (int)sizeof cl_ahead) cl_ahead[cl_ahead_n++] = got[i];
+		i++;
+	}
+	if (!raw_was) clDisableRaw();
+	clTermColorsFrom(got);
+#ifdef __APPLE__
+	/* no ground from the terminal: on a Mac at hand (not over ssh), the Mac's look */
+	if (hk_term_bg == HK_NO_RGB && hkHasDesktop()) { hk_term_bg_mac = 1; clBandFollowMac(); }
+#endif
+	clBandFrom(hk_term_bg, hk_term_fg);
+#else
+	(void)clTermColorsFrom;           /* the console here is not asked: term_bg only */
+	clBandFrom(hk_term_bg, hk_term_fg);
+#endif
+}
+
 static void clPutWrapped2(const char *color, const char *prefix, const char *cont,
                           const char *body) {
 	int cols = clTermCols();
 	int gut  = clCellWidth(prefix);
 	int avail = cols - gut - 1;
+	/* on the band: its shade under the row, carried to the edge by an erase (never a row of
+	   spaces: a window made narrower would wrap them) */
+	const char *band = cl_wrap_band && E.color_enabled ? cl_band : "", *edge = *band ? "\x1b[K" : "";
 	if (avail < 8) {            /* too narrow to be worth wrapping */
-		if (E.color_enabled) printf("%s%s%s%s\n", color, prefix, body, ANSI_RESET);
+		if (E.color_enabled) printf("%s%s%s%s%s%s\n", band, color, prefix, body, edge, ANSI_RESET);
 		else                 printf("%s%s\n", prefix, body);
 		return;
 	}
@@ -9068,7 +9298,7 @@ static void clPutWrapped2(const char *color, const char *prefix, const char *con
 
 		int n = (int)(end - p);
 		if (E.color_enabled)
-			printf("%s%s%.*s%s\n", color, first ? prefix : cont, n, p, ANSI_RESET);
+			printf("%s%s%s%.*s%s%s\n", band, color, first ? prefix : cont, n, p, edge, ANSI_RESET);
 		else
 			printf("%s%.*s\n", first ? prefix : cont, n, p);
 		first = 0;
@@ -9077,9 +9307,35 @@ static void clPutWrapped2(const char *color, const char *prefix, const char *con
 		while (*p == ' ' || *p == '\t') p++;   /* eat the break whitespace */
 	}
 	if (first) {                              /* body was empty */
-		if (E.color_enabled) printf("%s%s%s\n", color, prefix, ANSI_RESET);
+		if (E.color_enabled) printf("%s%s%s%s%s\n", band, color, prefix, edge, ANSI_RESET);
 		else                 printf("%s\n", prefix);
 	}
+}
+
+/* Your line: room above it, then each of its lines on the band, in bold. */
+static int cl_shown_any, cl_last_blank;  /* a chat row printed yet; the last one was blank */
+static void clUserLine(const char *text, int gap) {
+	if (gap) putchar('\n');
+	char col[64];
+	snprintf(col, sizeof col, "%s%s", E.color_enabled ? ANSI_BOLD : "", E.color_enabled ? TH_USER : "");
+	clBandFollowMac();
+	cl_wrap_band = 1;
+	const char *p = text ? text : "";
+	int first = 1;
+	do {
+		const char *nl = strchr(p, '\n');
+		size_t len = nl ? (size_t)(nl - p) : strlen(p);
+		char *one = malloc(len + 1);
+		if (!one) break;
+		memcpy(one, p, len);
+		one[len] = '\0';
+		if (len && one[len - 1] == '\r') one[len - 1] = '\0';
+		clPutWrapped2(col, first ? "\xE2\x80\xBA  " : "   ", "   ", one);
+		free(one);
+		first = 0;
+		p = nl ? nl + 1 : NULL;
+	} while (p);
+	cl_wrap_band = 0;
 }
 
 static void clPutWrapped(const char *color, const char *prefix, const char *body) {
@@ -9248,6 +9504,9 @@ static void clPrintRoleLineRaw(unsigned char role, const char *text) {
 		return;
 	}
 	if (role == HK_ROLE_AI && text && *text) clWhoHead();
+	int gap = cl_shown_any && !cl_last_blank;
+	cl_shown_any = 1;
+	cl_last_blank = 0;
 	size_t peer = role == HK_ROLE_SYSTEM && text && hk_agents_here[0] ? clPeerName(text) : 0;
 	if (peer) {                                   /* another hako's line: its glyph and name in its color */
 		const char *pc = clWhoColor(text, peer), *rest = text + peer;
@@ -9263,6 +9522,12 @@ static void clPrintRoleLineRaw(unsigned char role, const char *text) {
 			E.last_role_shown = role;
 			return;
 		}
+	}
+	if (role == HK_ROLE_USER) {
+		clUserLine(text, gap);
+		fflush(stdout);
+		E.last_role_shown = role;
+		return;
 	}
 	const char *prefix, *color;
 	switch (role) {
@@ -9311,6 +9576,7 @@ static void clPrintRoleLineRaw(unsigned char role, const char *text) {
 	/* A blank line is spacing, not content — giving it a gutter turns every
 	   paragraph break into a row of floating markers. */
 	if (!text || !*text) {
+		cl_last_blank = 1;
 		if (clRailOn() && role == HK_ROLE_AI && E.last_role_shown == HK_ROLE_AI)
 			printf("%s%s%s\n", TH_ACCENT, HK_RAIL_BODY, ANSI_RESET);
 		else
@@ -9408,9 +9674,23 @@ static void aiAddHistoryRole(aiData *data, const char *text, unsigned char role)
 	}
 }
 
+/* What a sign-in, :update and :usage say is for the moment: an old code, an update already
+   made, a plan's fill. Shown here and on a remote device but not saved with the chat, so a
+   resumed one does not draw them again as if now (12-07). The main thread's only: a reply's
+   notes from the worker meanwhile are saved as ever */
+static int hk_live_only = 0;
+static int hkSlashLiveOnly(const char *prompt) {
+	static const char *live[] = { "login", "logout", "update", "usage", NULL };
+	if (!prompt || (prompt[0] != ':' && prompt[0] != '/')) return 0;
+	size_t n = strcspn(prompt + 1, " ");
+	for (int i = 0; live[i]; i++) if (strlen(live[i]) == n && !strncmp(prompt + 1, live[i], n)) return 1;
+	return 0;
+}
+
 static void aiAddHistory(aiData *data, const char *text) {
 	aiAddHistoryRole(data, text, HK_ROLE_SYSTEM);
-	if (text && text[0] && text[0] != '\x01') hkLogMessage("system", text);
+	int live = hk_live_only && (!g_main_thread_set || pthread_equal(pthread_self(), g_main_thread));
+	if (text && text[0] && text[0] != '\x01' && !live) hkLogMessage("system", text);
 }
 
 static void aiSayf(aiData *data, const char *fmt, ...) {
@@ -9605,7 +9885,8 @@ static char *hkResponsesItems(const char *role, const char *body) {
 }
 
 /* responses: ChatGPT's Responses API, where a tool turn is input items of its own */
-static char *aiBuildMessagesJson(aiData *data, int responses) {
+/* marks: how many of the newest plain messages carry a cache mark (Claude through a router) */
+static char *aiBuildMessagesJson(aiData *data, int responses, int marks) {
 	int cap = 4096;
 	char *out = malloc(cap);
 	if (!out) return NULL;
@@ -9619,6 +9900,13 @@ static char *aiBuildMessagesJson(aiData *data, int responses) {
 		left -= hkImageRefs(m->content);
 		if (left < 0 && img_from < data->message_count) break;
 		img_from = i;
+	}
+	int mark_from = data->message_count;
+	for (int i = data->message_count - 1, left = marks; left > 0 && i >= 0; i--) {
+		const aiMessage *m = &data->messages[i];
+		if (m->raw || !m->role || !m->content || !*m->content || !strcmp(m->role, "tool") || !strcmp(m->role, "system")) continue;
+		mark_from = i;
+		left--;
 	}
 	for (int i = 0; i < data->message_count; i++) {
 		const char *content = data->messages[i].content ? data->messages[i].content : "";
@@ -9659,19 +9947,23 @@ static char *aiBuildMessagesJson(aiData *data, int responses) {
 			len += clen;
 			out[len++] = '}';
 		} else {
-			len += snprintf(out + len, cap - len, "{\"role\":\"%s\",\"content\":\"", data->messages[i].role);
+			const char *role = data->messages[i].role;
+			int mark = i >= mark_from && *content && strcmp(role, "tool") && strcmp(role, "system");
+			len = (int)hkCatf(out, (size_t)len, (size_t)cap, mark ? "{\"role\":\"%s\",\"content\":[{\"type\":\"text\",\"text\":\""
+			                                                     : "{\"role\":\"%s\",\"content\":\"", role);
 			char *esc = malloc(clen * 6 + 8);
 			hkJsonEscapeInto(content, esc, clen * 6 + 8);
 			int elen = strlen(esc);
-			if (len + elen + 8 >= cap) {
-				cap = (len + elen) * 2;
+			if (len + elen + 64 >= cap) {
+				cap = (len + elen) * 2 + 64;
 				out = realloc(out, cap);
 			}
 			memcpy(out + len, esc, elen);
 			len += elen;
 			free(esc);
-			out[len++] = '"';
-			out[len++] = '}';
+			const char *tail = mark ? "\",\"cache_control\":{\"type\":\"ephemeral\"}}]}" : "\"}";
+			memcpy(out + len, tail, strlen(tail));
+			len += (int)strlen(tail);
 		}
 	}
 	out[len++] = ']';
@@ -12213,13 +12505,14 @@ static void hkRenderToolCallRaw(const char *call) {
 	/* Hangs off the rail as a ledger entry rather than floating at column 0. */
 	if (clRailOn()) {
 		char body[400];
-		snprintf(body, sizeof(body), "%s%s %s%s", ANSI_TOOL, glyph, call, ANSI_RESET);
+		snprintf(body, sizeof(body), "%s%s %s%.*s\x1b[22m%s%s", ANSI_TOOL, glyph, ANSI_BOLD, (int)strlen(fname), call,
+		         call + strlen(fname), ANSI_RESET);   /* the tool's name stands out from its argument */
 		char pfx[64], cont[64];
 		snprintf(pfx,  sizeof(pfx),  "%s%s%s", TH_ACCENT, HK_RAIL_TEE, ANSI_RESET);
 		snprintf(cont, sizeof(cont), "%s%s%s  ", TH_ACCENT, HK_RAIL_BODY, ANSI_RESET);
 		clPutWrapped2("", pfx, cont, body);
 	} else if (E.color_enabled) {
-		printf("%s%s %s%s\n", ANSI_TOOL, glyph, call, ANSI_RESET);
+		printf("%s%s %s%s\x1b[22m%s%s\n", ANSI_TOOL, glyph, ANSI_BOLD, fname, call + strlen(fname), ANSI_RESET);
 	} else {
 		printf("%s %s\n", glyph, call);
 	}
@@ -12764,13 +13057,23 @@ static void hkAnnounceToolResult(aiData *data, const char *result) {
 	clOutEnd(data);
 }
 
+/* Claude through a router (Nous, OpenRouter) caches only what is marked, on the OpenAI wire a
+   cache_control on a content part. Unmarked, every tool round paid the whole chat at full input
+   price (12-07: one Opus turn of 27 calls took 94% of a Nous Plus day) */
+static int hkRouterCache(enum aiProviderType type) {
+	const char *ep = E.ai_endpoint, *m = E.ai_model;
+	return E.ai_prompt_cache && type == AI_PROVIDER_OPENAI && ep && m && !hkOAuthIs("chatgpt")
+	    && (strstr(ep, "openrouter") || strstr(ep, "nousresearch")) && strstr(m, "claude");
+}
+
 static int aiBuildRequest(aiData *data, enum aiProviderType type, hkReqParts *out) {
 	/* Whatever the credential's provenance — pasted, refreshed, read from a file
 	   — it is about to be interpolated into a quoted shell argument. */
 	hkTrimSecret(&E.ai_api_key);
 	memset(out, 0, sizeof(*out));
 	int chatgpt = type == AI_PROVIDER_OPENAI && hkOAuthIs("chatgpt");
-	char *msgs = aiBuildMessagesJson(data, chatgpt);
+	int rcache = hkRouterCache(type);
+	char *msgs = aiBuildMessagesJson(data, chatgpt, rcache ? 3 : 0);    /* the system prompt is the fourth */
 	if (!msgs) return -1;
 
 	const char *endpoint = E.ai_endpoint;
@@ -12833,17 +13136,13 @@ static int aiBuildRequest(aiData *data, enum aiProviderType type, hkReqParts *ou
 	if (sys_esc && *sys_esc && type != AI_PROVIDER_ANTHROPIC && !chatgpt) {
 		size_t mlen = strlen(msgs);
 		size_t elen = strlen(sys_esc);
-		size_t cap = mlen + elen + 64;
+		size_t cap = mlen + elen + 160;
 		msgs_with_sys = malloc(cap);
 		if (msgs_with_sys) {
 			int empty = (mlen >= 2 && msgs[0] == '[' && msgs[1] == ']');
-			if (empty) {
-				snprintf(msgs_with_sys, cap,
-					"[{\"role\":\"system\",\"content\":\"%s\"}]", sys_esc);
-			} else {
-				snprintf(msgs_with_sys, cap,
-					"[{\"role\":\"system\",\"content\":\"%s\"},%s", sys_esc, msgs + 1);
-			}
+			const char *sfmt = rcache ? "[{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"%s\",\"cache_control\":{\"type\":\"ephemeral\"}}]}%s%s"
+			                          : "[{\"role\":\"system\",\"content\":\"%s\"}%s%s";
+			snprintf(msgs_with_sys, cap, sfmt, sys_esc, empty ? "]" : ",", empty ? "" : msgs + 1);
 			free(msgs);
 			msgs = msgs_with_sys;
 		}
@@ -13064,7 +13363,8 @@ static int aiBuildRequest(aiData *data, enum aiProviderType type, hkReqParts *ou
 			break;
 		}
 		int copilot = E.ai_oauth_provider && !strcmp(E.ai_oauth_provider, "github-copilot");
-		int ghmodels = endpoint && strstr(endpoint, "models.inference.ai.azure.com");
+		int ghmodels = hkIsGhModels(endpoint);
+		if (ghmodels) endpoint = HAKO_GHMODELS_ENDPOINT;
 		size_t elen = endpoint ? strlen(endpoint) : 0;
 		int has_v1 = elen >= 3 && !strcmp(endpoint + elen - 3, "/v1");
 		int compat_base = elen >= 14 && !strcmp(endpoint + elen - 14, "/v1beta/openai");   /* groq's /openai still wants /v1 */
@@ -13091,55 +13391,11 @@ static int aiBuildRequest(aiData *data, enum aiProviderType type, hkReqParts *ou
 	return (out->url && out->headers) ? 0 : -1;
 }
 
+/* A JSON string value from its first character to its closing quote, decoded */
 static char *aiExtractStringValue(const char *p) {
-	int cap = 1024, len = 0;
-	char *result = malloc(cap);
-	while (*p && *p != '"') {      /* the escape branch below consumes `\\` as a pair */
-		if (len >= cap - 8) { cap *= 2; result = realloc(result, cap); }
-		if (*p == '\\' && *(p + 1)) {
-			p++;
-			switch (*p) {
-			case 'n': result[len++] = '\n'; break;
-			case 't': result[len++] = '\t'; break;
-			case 'r': result[len++] = '\r'; break;
-			case 'b': result[len++] = '\b'; break;
-			case 'f': result[len++] = '\f'; break;
-			case '"': result[len++] = '"'; break;
-			case '\\': result[len++] = '\\'; break;
-			case '/': result[len++] = '/'; break;
-			case 'u': {
-				if (!p[1] || !p[2] || !p[3] || !p[4]) { result[len++] = '\\'; result[len++] = 'u'; break; }
-				unsigned cp = 0; int ok = 1;
-				for (int i = 1; i <= 4; i++) {
-					char c = p[i]; cp <<= 4;
-					if      (c >= '0' && c <= '9') cp |= (unsigned)(c - '0');
-					else if (c >= 'a' && c <= 'f') cp |= (unsigned)(c - 'a' + 10);
-					else if (c >= 'A' && c <= 'F') cp |= (unsigned)(c - 'A' + 10);
-					else { ok = 0; break; }
-				}
-				if (!ok) { result[len++] = '\\'; result[len++] = 'u'; break; }
-				p += 4;
-				if (cp < 0x80) {
-					result[len++] = (char)cp;
-				} else if (cp < 0x800) {
-					result[len++] = (char)(0xC0 | (cp >> 6));
-					result[len++] = (char)(0x80 | (cp & 0x3F));
-				} else {
-					result[len++] = (char)(0xE0 | (cp >> 12));
-					result[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-					result[len++] = (char)(0x80 | (cp & 0x3F));
-				}
-				break;
-			}
-			default: result[len++] = '\\'; result[len++] = *p; break;
-			}
-		} else {
-			result[len++] = *p;
-		}
-		p++;
-	}
-	result[len] = '\0';
-	return result;
+	const char *e = p;
+	while (*e && *e != '"') e += (*e == '\\' && e[1]) ? 2 : 1;     /* \\ and \" go as pairs */
+	return hkJsonUnescape(p, (int)(e - p));
 }
 
 static char *aiExtractApiError(const char *json) {
@@ -14583,14 +14839,18 @@ static int hkAnthropicStreams(void) {
    Anthropic) had Opus split a file it was writing over several rounds (12-06, "the file
    was too large for one write"): the big models write far longer, so they get room. Claude
    gets 32000 streamed, 16000 whole (a reply that long without a stream runs into the
-   server's ten minutes); GPT-5 32000; everything else keeps 4096, since hosts turn away a
-   max above their model's own. */
+   server's ten minutes); GPT-5 on 32000; everything else keeps 4096, since hosts turn away a
+   max above their model's own. A router's id names the vendor first (anthropic/claude-opus-5.5
+   on Nous or OpenRouter): read past it. Before (12-20), GPT-6 and Claude through a router got
+   4096, a reasoning model's thinking included: long answers cut short, files split over rounds. */
 static int hkOutputCap(int type, const char *model) {
 	if (!model) return 4096;
-	if (type == AI_PROVIDER_ANTHROPIC && !strstr(model, "claude-3")
-	    && (strstr(model, "opus") || strstr(model, "sonnet") || strstr(model, "fable") || strstr(model, "haiku")))
-		return hkAnthropicStreams() ? 32000 : 16000;
-	if (type == AI_PROVIDER_OPENAI && !strncmp(model, "gpt-5", 5)) return 32000;
+	const char *bare = strrchr(model, '/') ? strrchr(model, '/') + 1 : model;
+	int big_claude = !strstr(bare, "claude-3")
+	    && (strstr(bare, "opus") || strstr(bare, "sonnet") || strstr(bare, "fable") || strstr(bare, "haiku"));
+	if (type == AI_PROVIDER_ANTHROPIC && big_claude) return hkAnthropicStreams() ? 32000 : 16000;
+	if (type == AI_PROVIDER_OPENAI && big_claude && strstr(bare, "claude")) return E.ai_stream ? 32000 : 16000;
+	if (type == AI_PROVIDER_OPENAI && !strncmp(bare, "gpt-", 4) && bare[4] >= '5' && bare[4] <= '9') return 32000;
 	return 4096;
 }
 
@@ -14682,6 +14942,7 @@ static const char *hkProviderLabel(void) {
 			{ "nousresearch",                 "nous"          },
 			{ "x.ai",                         "xai"           },
 			{ "generativelanguage",           "gemini"        },
+			{ "models.github.ai",             "github-models" },
 			{ "models.inference.ai.azure.com","github-models" },
 			{ "githubcopilot",                "copilot"       },
 			{ "/backend-api/codex",           "chatgpt"       },
@@ -14696,7 +14957,7 @@ static const char *hkCuratedModels(void) {
 	const char *match = hkProviderLabel();
 	/* both catalogs depend on the plan: the live list is the real one */
 	if (!strcmp(match, "copilot"))       return "gpt-4.1, gpt-5-mini, claude-sonnet-4.5";
-	if (!strcmp(match, "github-models")) return "gpt-4.1-mini, gpt-4.1";
+	if (!strcmp(match, "github-models")) return "openai/gpt-4.1-mini, openai/gpt-4.1";
 	for (size_t i = 0; i < sizeof(HK_MODEL_SUGG) / sizeof(HK_MODEL_SUGG[0]); i++)
 		if (!strcmp(HK_MODEL_SUGG[i].prov, match)) return HK_MODEL_SUGG[i].models;
 	return NULL;
@@ -14815,9 +15076,13 @@ static int hkModelListReq(char *url, size_t ucap, char *hdr, size_t hcap) {
 			snprintf(hdr, hcap, "-H 'x-goog-api-key: %s'", api_key);
 			return 0;
 		}
+		if (hkIsGhModels(endpoint)) {
+			snprintf(url, ucap, "%s", HAKO_GHMODELS_CATALOG);
+			snprintf(hdr, hcap, "-H 'Authorization: Bearer %s' -H 'Accept: application/vnd.github+json'", api_key);
+			return 0;
+		}
 		int copilot = hkOAuthIs("github-copilot");
-		int ghmodels = strstr(endpoint, "models.inference.ai.azure.com") != NULL;
-		snprintf(url, ucap, "%s%s", endpoint, (copilot || ghmodels) ? "/models" : "/v1/models");
+		snprintf(url, ucap, "%s%s", endpoint, copilot ? "/models" : "/v1/models");
 		snprintf(hdr, hcap, "-H 'Authorization: Bearer %s' %s", api_key, copilot
 			? "-H 'Editor-Version: " HAKO_COPILOT_EDITOR_VER "' -H 'Copilot-Integration-Id: vscode-chat'"
 			: "");
@@ -15303,6 +15568,70 @@ static char *hkFindHakm(void) {
 	if (system("command -v hakm >/dev/null 2>&1") == 0) return strdup("hakm");
 	return NULL;
 #endif
+#endif
+}
+
+/* The frame wire this hako speaks to `hakm --serve` (the R/E/T length frames).
+   hakm says its own in its version line, "hakm v0.0.13 wire 1 (build ...)"; a
+   hakm that names none is from before the number and speaks wire 1. It is not a
+   frame sent first: hako 0.4.7 takes the first frame that is not T as the reply,
+   so the version line carries it (agreed with the engine 12-09). */
+#define HKM_WIRE 1
+
+static int hkHakmWireOf(const char *line) {
+	const char *w = line ? strstr(line, " wire ") : NULL;
+	int n = w ? atoi(w + 6) : 1;
+	return n > 0 ? n : 1;
+}
+
+/* NULL when hakm speaks this hako's wire, or else why not, for the turn's error
+   (12-09: a mismatch would read as "no local engine answered", or a garbled
+   reply). Asked once per engine path, since a version line costs a process start. */
+static char *hkHakmWireWhy(const char *hakm) {
+#ifdef HAKO_WASM
+	(void)hakm;
+	return NULL;
+#else
+	static char *asked, *line;
+	if (!hakm) return NULL;
+	if (!asked || strcmp(asked, hakm) != 0) {
+		char *cmd = NULL; size_t cl = 0, cc = 0;
+#ifdef _WIN32
+		hkSbAdd(&cmd, &cl, &cc, "\"", 1);
+		hkSbAdd(&cmd, &cl, &cc, hakm, strlen(hakm));
+		hkSbAdd(&cmd, &cl, &cc, "\" --version 2>NUL", 17);
+#else
+		hkSbAdd(&cmd, &cl, &cc, "'", 1);
+		for (const char *q = hakm; *q; q++) hkSbAdd(&cmd, &cl, &cc, *q == '\'' ? "'\\''" : q, *q == '\'' ? 4 : 1);
+		hkSbAdd(&cmd, &cl, &cc, "' --version 2>/dev/null", 23);
+#endif
+		free(line);
+		line = cmd ? hkRunShellCapture(cmd, 512, 5) : NULL;
+		free(cmd);
+		free(asked);
+		asked = strdup(hakm);
+	}
+	int w = hkHakmWireOf(line);
+	if (w == HKM_WIRE) return NULL;
+	char said[200] = "";
+	if (line) {
+		size_t n = strcspn(line, "\r\n");
+		snprintf(said, sizeof said, "%.*s", (int)(n < sizeof said - 1 ? n : sizeof said - 1), line);
+	}
+	char m[700];
+	if (w > HKM_WIRE)
+		snprintf(m, sizeof m, "Error: this engine talks to hako in a newer way (wire %d) than this hako knows (wire %d), so nothing was sent to it.\n"
+		         "  it is: %s\n  update hako: :update", w, HKM_WIRE, said);
+	else
+		snprintf(m, sizeof m, "Error: this engine talks to hako in an older way (wire %d) than this hako needs (wire %d), so nothing was sent to it.\n"
+		         "  it is: %s\n"
+#ifdef _WIN32
+		         "  update the engine, in PowerShell: irm https://raw.githubusercontent.com/mithraeums/hako/main/install.ps1 | iex",
+#else
+		         "  update the engine: curl -fsSL https://mithraeums.github.io/hakm.sh | sh",
+#endif
+		         w, HKM_WIRE, said);
+	return strdup(m);
 #endif
 }
 
@@ -15819,6 +16148,7 @@ static void *hkPrewarmThread(void *arg) {
 	aiData *data = (aiData *)arg;
 	char *hakm = hkFindHakm();
 	if (!hakm) return NULL;
+	{ char *why = hkHakmWireWhy(hakm); if (why) { free(why); free(hakm); return NULL; } }   /* the turn will say why */
 	char *path = hkMithraeumModelPath(E.ai_model);
 	if (path && access(path, R_OK) != 0) {
 		char *avail = hkMithraeumFirstAvailable();
@@ -15958,6 +16288,14 @@ static char *hkMithraeumChat(aiData *data, char **err) {
 		return NULL;
 	}
 
+	{
+		char *why = hkHakmWireWhy(hakm);
+		if (why) {
+			free(fb); free(hakm); free(path);
+			if (err) *err = why; else free(why);
+			return NULL;
+		}
+	}
 	char *out = NULL;
 	char engine_said[1024] = "";
 	int trimmed = 0;
@@ -17704,7 +18042,10 @@ static char hk_slash_prompt[4096];       /* /<skill> <text>: the text, for the c
 static int hkHandleSlash(aiData *data, const char *prompt) {
 	if (!hk_slash_depth) hk_menu_pick = 0;
 	hk_slash_depth++;
+	int live = hkSlashLiveOnly(prompt);
+	hk_live_only += live;
 	int r = hkHandleSlashCmd(data, prompt);
+	hk_live_only -= live;
 	hk_slash_depth--;
 	return r;
 }
@@ -18660,8 +19001,17 @@ static int hkHandleSlashCmd(aiData *data, const char *prompt) {
 		if (!hk_update_ready && hkUpdateLatest(tag, sizeof tag, 1)) hkUpdateNote(tag);
 		if (hk_update_ready) {
 			aiSayf(data, "hako %s, and %s is out", HAKO_VERSION, hk_update_latest);
-			aiAddHistory(data, "  hako --update replaces this binary (sha256 checked); or reinstall:");
-			aiAddHistory(data, "  curl -fsSL https://mithraeums.github.io/hako.sh | sh");
+			char self[PATH_MAX];
+			const char *pm = clOwnPath(self, sizeof self) == 0 ? hkInstalledBy(self) : NULL;
+			if (pm) aiSayf(data, "  this hako came from %s", pm);
+			else {
+				aiAddHistory(data, "  hako --update replaces this binary (sha256 checked); or reinstall:");
+#ifdef _WIN32
+				aiAddHistory(data, "  irm https://mithraeums.github.io/hako.ps1 | iex");
+#else
+				aiAddHistory(data, "  curl -fsSL https://mithraeums.github.io/hako.sh | sh");
+#endif
+			}
 		} else if (tag[0] || hkUpdateLatest(tag, sizeof tag, 0))
 			aiSayf(data, "hako %s is the newest (%s)", HAKO_VERSION, tag);
 		else aiSayf(data, "hako %s; could not reach GitHub to compare (try again later)", HAKO_VERSION);
@@ -18989,7 +19339,7 @@ static int hkHandleSlashCmd(aiData *data, const char *prompt) {
 		for (int i = 0; i < hk_skill_n; i++) {
 			if ((int)strlen(hk_skill_names[i]) != cmdlen || strncasecmp(hk_skill_names[i], cmd, cmdlen)) continue;
 			char u[96];
-			snprintf(u, sizeof u, ":use %s", hk_skill_names[i]);
+			snprintf(u, sizeof u, ":use %.63s", hk_skill_names[i]);    /* cmdlen < 64: the name fits */
 			hkHandleSlashCmd(data, u);
 			if (arg && *arg) {
 				snprintf(hk_slash_prompt, sizeof hk_slash_prompt, "%s", arg);
@@ -19235,6 +19585,7 @@ static void clRcApplyKey(const char *key, const char *val) {
 	else if (strcmp(key, "ai_tools_enabled") == 0) { E.ai_tools_enabled = atoi(val) ? 1 : 0; hk_rc_pin.tools = 1; }
 	else if (strcmp(key, "ai_stream") == 0) { E.ai_stream = atoi(val) ? 1 : 0; hk_rc_pin.stream = 1; }
 	else if (strcmp(key, "show_splash") == 0) { E.show_splash = atoi(val) ? 1 : 0; }
+	else if (strcmp(key, "term_bg") == 0) { hkTermBgSet(val); }
 	else if (strcmp(key, "mouse") == 0) { E.mouse_enabled = atoi(val) ? 1 : 0; }
 	else if (strcmp(key, "ai_auto_approve") == 0) { E.ai_auto_approve = atoi(val) ? 1 : 0; hk_rc_pin.auto_approve = 1; }
 	else if (strcmp(key, "update_check") == 0) { E.update_check = atoi(val) ? 1 : 0; }
@@ -19384,6 +19735,18 @@ static int hkUpdateLatest(char *tag, size_t cap, int fetch) {
 	if (n > 0 && n < (int)sizeof body) hk_fs_write(path, body, (size_t)n, 0);
 	return tag[0] != 0;
 #endif
+}
+
+/* The bar's mode mark. Windows' console host (conhost, where cmd and PowerShell
+   open before Windows 11) draws in Consolas, which has no U+25B6: two boxes.
+   Windows Terminal (WT_SESSION) and editors' terminals (TERM_PROGRAM) have it. */
+static const char *hkPlayMark(void) {
+#ifdef _WIN32
+	static int ascii = -1;
+	if (ascii < 0) ascii = !getenv("WT_SESSION") && !getenv("TERM_PROGRAM");
+	if (ascii) return ">>";
+#endif
+	return "\xE2\x96\xB6\xE2\x96\xB6";
 }
 
 static void hkUpdateNote(const char *tag) {
@@ -20365,7 +20728,7 @@ static int clReadLineRaw2(const char *prompt, char *out, size_t cap) {
 			int pr = left > 0 ? clTtyWait((int)left) : 0;
 #else
 			struct pollfd pf = { STDIN_FILENO, POLLIN, 0 };
-			int pr = left > 0 ? poll(&pf, 1, (int)left) : 0;
+			int pr = cl_ahead_i < cl_ahead_n ? 1 : left > 0 ? poll(&pf, 1, (int)left) : 0;
 #endif
 			if (pr < 0 && errno == EINTR) {
 				if (cl_winch) {                  /* another resize: it restarts the wait */
@@ -20709,8 +21072,21 @@ static int clReadLineRaw2(const char *prompt, char *out, size_t cap) {
 				else hkVoiceStop();
 				continue;
 			}
+			if (s1 == ']') {                 /* a color answer that came after the start's wait */
+				char t;
+				for (int k = 0; k < 256 && clReadByteTimeout(&t, 50); k++) {
+					if (t == 7) break;
+					if (t == 0x1b) { clReadByteTimeout(&t, 50); break; }
+				}
+				continue;
+			}
 			if (s1 != '[' && s1 != 'O') continue;
 			if (read(STDIN_FILENO, &s2, 1) != 1) continue;
+			if (s2 == '?') {                 /* ESC [ ? ... c: the terminal's own answer, not a key */
+				char t;
+				for (int k = 0; k < 64 && clReadByteTimeout(&t, 50); k++) if (t >= 0x40 && t <= 0x7e) break;
+				continue;
+			}
 			if (s2 == '<') {                 /* SGR mouse: \x1b[<b;col;rowM|m */
 				char mb[32]; int mn = 0, mc;
 				while (mn < (int)sizeof(mb) - 1) {
@@ -20821,7 +21197,6 @@ static int clReadLineRaw2(const char *prompt, char *out, size_t cap) {
 #define HAKO_COPILOT_EXCHANGE_URL "https://api.github.com/copilot_internal/v2/token"
 
 #define HAKO_GHMODELS_CLIENT_ID   "178c6fc778ccc68e1d6a"
-#define HAKO_GHMODELS_ENDPOINT    "https://models.inference.ai.azure.com"
 
 #define HAKO_OR_AUTH_URL          "https://openrouter.ai/auth"
 #define HAKO_OR_EXCHANGE_URL      "https://openrouter.ai/api/v1/auth/keys"
@@ -21834,6 +22209,25 @@ static const char *clPlatformDir(void) {
 #endif
 }
 
+/* Who put this binary here, if a package manager did: its own update command.
+   --update leaves such a binary alone: pacman owns /usr/bin, the Nix store is
+   read-only, and a Homebrew, Scoop or winget copy replaced behind their back
+   would be put back, or be one the manager no longer knows the version of. */
+static const char *hkInstalledBy(const char *self) {
+	static const struct { const char *in, *how; } PM[] = {
+		{ "/nix/store/", "Nix: nix profile upgrade, or update the flake that pins it" },
+		{ "/cellar/",    "Homebrew: brew upgrade hako" },
+		{ "\\scoop\\apps\\", "Scoop: scoop update hako" },
+		{ "\\winget\\",  "winget: winget upgrade Mithraeum.Hako" },
+	};
+	if (!self || !*self) return NULL;
+	for (size_t i = 0; i < sizeof PM / sizeof PM[0]; i++)
+		if (strcasestr(self, PM[i].in)) return PM[i].how;
+	if (!strncmp(self, "/usr/bin/", 9))
+		return "the system's package manager: pacman -Syu on Arch (or your AUR helper), apt or dnf elsewhere";
+	return NULL;
+}
+
 static int clCmdUpdate(int force) {
 #ifdef HAKO_WASM
 	(void)force;
@@ -21847,26 +22241,24 @@ static int clCmdUpdate(int force) {
 		return 1;
 	}
 
+	/* GitHub answers in indented JSON ("tag_name": "v0.4.7", a space after the
+	   colon), and a strstr for "tag_name":" never matched it: until 0.4.8
+	   --update stopped here everywhere, as "could not fetch latest release" */
 	char tag[64] = {0};
 	{
-		char cmd[512];
-		snprintf(cmd, sizeof(cmd),
-			"curl -fsSL https://api.github.com/repos/%s/releases/latest 2>/dev/null", HAKO_REPO);
-		FILE *fp = popen(cmd, "r");
-		if (!fp) { fprintf(stderr, "update: curl spawn failed\n"); return 1; }
-		char json[16384]; size_t n = fread(json, 1, sizeof(json)-1, fp); json[n] = '\0';
-		pclose(fp);
-		char *p = strstr(json, "\"tag_name\":\"");
-		if (!p) {
+		char url[160];
+		snprintf(url, sizeof url, "https://api.github.com/repos/%s/releases/latest", HAKO_REPO);
+		hkHttpReq req = { .method = "GET", .url = url, .timeout_s = 20 };
+		char *resp = hk_http_fetch(&req);
+		char *got = resp ? hkExtractJsonString(resp, "tag_name") : NULL;
+		free(resp);
+		if (!got || !*got || strlen(got) >= sizeof tag) {
+			free(got);
 			fprintf(stderr, "update: could not fetch latest release (network? rate limit?)\n");
 			return 1;
 		}
-		p += 12;
-		char *e = strchr(p, '"');
-		if (!e) { fprintf(stderr, "update: malformed release json\n"); return 1; }
-		int tlen = (int)(e - p);
-		if (tlen >= (int)sizeof(tag)) tlen = sizeof(tag) - 1;
-		memcpy(tag, p, tlen); tag[tlen] = '\0';
+		snprintf(tag, sizeof tag, "%s", got);
+		free(got);
 	}
 
 	char cur_tag[64];
@@ -21877,13 +22269,45 @@ static int clCmdUpdate(int force) {
 		return 0;
 	}
 
+	char self[PATH_MAX];
+	if (clOwnPath(self, sizeof(self)) != 0) {
+		fprintf(stderr, "update: can't resolve own path\n");
+		return 1;
+	}
+	const char *pm = hkInstalledBy(self);
+	if (pm) {
+		printf("this hako came from %s\n", pm);
+		return 0;
+	}
+
+#ifdef _WIN32
+	/* No tar -z, sha256sum or POSIX quoting here, and a running .exe can be
+	   renamed but not overwritten: install.ps1 does all of it, into this folder.
+	   Until 0.4.8 this branch wrote to a /tmp Windows lacks and never worked. */
+	{
+		char dir[PATH_MAX], base[256], cmd[512];
+		snprintf(dir, sizeof dir, "%s", self);
+		char *sl = strrchr(dir, '\\');
+		if (!sl) sl = strrchr(dir, '/');
+		if (sl) *sl = '\0';
+		snprintf(base, sizeof base, "https://github.com/%s/releases/download/%s", HAKO_REPO, tag);
+		_putenv_s("HAKO_DIR", dir);
+		_putenv_s("HAKO_BASE", base);
+		_putenv_s("HAKO_NOPATH", "1");
+		fflush(stdout);   /* the console gets "latest:" before the installer's lines */
+		snprintf(cmd, sizeof cmd, "powershell -NoProfile -ExecutionPolicy Bypass -Command "
+		         "\"irm https://raw.githubusercontent.com/%s/main/install.ps1 | iex\"", HAKO_REPO);
+		if (system(cmd) != 0) {
+			fprintf(stderr, "update: the installer stopped (above); or run: irm https://mithraeums.github.io/hako.ps1 | iex\n");
+			return 1;
+		}
+		printf("updated: %s to %s\n", cur_tag, tag);
+		return 0;
+	}
+#else
 	char tmp_dir[256];
 	snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/hako-update-%ld", hk_time_unix());
-#ifdef _WIN32
-	_mkdir(tmp_dir);
-#else
 	mkdir(tmp_dir, 0700);
-#endif
 
 	char tmp_archive[512];
 	snprintf(tmp_archive, sizeof(tmp_archive), "%s/%s", tmp_dir, asset);
@@ -21933,17 +22357,7 @@ static int clCmdUpdate(int force) {
 	}
 
 	char new_bin[512];
-#ifdef _WIN32
-	snprintf(new_bin, sizeof(new_bin), "%s/%s/hako.exe", tmp_dir, pdir);
-#else
 	snprintf(new_bin, sizeof(new_bin), "%s/%s/hako", tmp_dir, pdir);
-#endif
-
-	char self[PATH_MAX];
-	if (clOwnPath(self, sizeof(self)) != 0) {
-		fprintf(stderr, "update: can't resolve own path; new binary at %s\n", new_bin);
-		return 1;
-	}
 
 	if (rename(new_bin, self) != 0) {
 		fprintf(stderr, "update: atomic replace failed (%s)\n", strerror(errno));
@@ -21952,20 +22366,15 @@ static int clCmdUpdate(int force) {
 		fprintf(stderr, "  copy manually with sudo if cross-device or permission denied.\n");
 		return 1;
 	}
-#ifndef _WIN32
 	chmod(self, 0755);
-#endif
 	printf("updated: %s → %s\n", cur_tag, tag);
 
 	char rmcmd[512];
-#ifdef _WIN32
-	snprintf(rmcmd, sizeof(rmcmd), "rmdir /s /q \"%s\"", tmp_dir);
-#else
 	snprintf(rmcmd, sizeof(rmcmd), "rm -rf '%s'", tmp_dir);
-#endif
 	if (system(rmcmd)) {}
 	return 0;
-#endif
+#endif /* _WIN32 */
+#endif /* HAKO_WASM */
 }
 
 
@@ -22070,6 +22479,9 @@ static const char *clStrCaseStr(const char *hay, const char *needle) {
 }
 
 static int clReadByteTimeout(char *c, int ms) {
+#if !defined(_WIN32) && !defined(HAKO_WASM)
+	if (cl_ahead_i < cl_ahead_n) return read(STDIN_FILENO, c, 1) == 1;   /* typed during the colors question */
+#endif
 #ifndef _WIN32
 	fd_set fds;
 	FD_ZERO(&fds);
@@ -23133,17 +23545,20 @@ static int hkSlashRefusedRemote(const char *cmd) {
 		return strcmp(a, "ask") != 0 && strcmp(a, "plan") != 0 && strcmp(a, "auto") != 0;
 	}
 	/* :remote on shares the chat open in the terminal, that one: a device may not
-	   switch it to another, start a new one or delete the past ones. A headless
-	   --serve has no terminal, and there the page picks */
+	   switch it to another, start a new one or delete the past ones (2: its own
+	   answer, the one above told a phone it had asked for more power, 12-10). A
+	   headless --serve has no terminal, and there the page picks */
 	if (hs_attached) {
 		static const char *chats[] = { "resume", "session new", "sessions clear", "join", NULL };
 		for (int i = 0; chats[i]; i++) {
 			size_t n = strlen(chats[i]);
-			if (!strncmp(cmd, chats[i], n) && (!cmd[n] || cmd[n] == ' ')) return 1;
+			if (!strncmp(cmd, chats[i], n) && (!cmd[n] || cmd[n] == ' ')) return 2;
 		}
 	}
 	return 0;
 }
+#define HK_REFUSED_WIDEN "not from a remote device: only the desktop terminal can widen what the agent may do"
+#define HK_REFUSED_CHAT  "this chat is shared from its terminal: another chat, or a new one, starts there"
 
 /* A chat picked back up (hako --serve starting, a folder opened) has rows no page has
    seen: this mark says which chat and how many of its rows, at the point in the stream
@@ -23221,9 +23636,9 @@ static int clPipeHandleLine(aiData *data, const char *line) {
 			free(type);
 			return 0;
 		}
-		if (cmd && E.serve_mode && hkSlashRefusedRemote(cmd)) {
-			clPipeEmitMsg("system",
-				"not from a remote device: only the desktop terminal can widen what the agent may do");
+		int refused = cmd && E.serve_mode ? hkSlashRefusedRemote(cmd) : 0;
+		if (refused) {
+			clPipeEmitMsg("system", refused == 2 ? HK_REFUSED_CHAT : HK_REFUSED_WIDEN);
 			clPipeEmitDone(NULL);
 			free(cmd);
 			free(type);
@@ -23419,6 +23834,9 @@ fail:
 #  if __has_include("hako_web.h")
 #    include "hako_web.h"
 #    define HS_EMBEDDED 1
+#    ifndef HAKO_WEB_STUDIO
+#      define HAKO_WEB_STUDIO "unnamed"      /* a hako_web.h from before pages were named */
+#    endif
 #  endif
 #endif
 
@@ -25278,9 +25696,9 @@ static int hsRouteToTerminal(const char *type, const char *value) {
 		hsInjectPush(line);
 		return 1;
 	}
+	int refused = value && *value ? hkSlashRefusedRemote(line) : 0;
 	if (value && *value)
-		clPipeEmitMsg("system", hkSlashRefusedRemote(line)
-			? "not from a remote device: only the desktop terminal can widen what the agent may do"
+		clPipeEmitMsg("system", refused == 2 ? HK_REFUSED_CHAT : refused ? HK_REFUSED_WIDEN
 			: "menus open at the desktop. here, use the studio's menus or give the name (:model <id>)");
 	/* Nothing runs, so this is the whole answer: the device marked itself busy
 	   when it sent, and without a done it said thinking forever (11-05). Not
@@ -26547,12 +26965,29 @@ static int hrBindRefused(const char *r) {
 	return r && r[0] == 'n' && r[1] == 'o' && (r[2] == '\n' || !r[2]);
 }
 
+/* What the terminal hears about reaching the account: nothing for a blip (two
+   tries in a row fail before it says so, about three seconds), and once it is
+   back, that it is, so "still trying" is not the last word left on screen and
+   a later outage is told too. 12-10: the desk showed the line and never more. */
+static const char *hrReachNote(int ok, int *fails, int *said) {
+	if (ok) {
+		int was = *said;
+		*fails = 0; *said = 0;
+		return was ? "remote: reached your account again" : NULL;
+	}
+	if (++*fails == 3 && !*said) {
+		*said = 1;
+		return "remote: can't reach your account right now, still trying (the here link works)";
+	}
+	return NULL;
+}
+
 static void *hrThread(void *arg) {
 	(void)arg;
 	static uint8_t buf[300 * 1024];
 	static char was[HR_PEERS][HR_ADDR];   /* who had a session when the link dropped */
 	int nwas = 0;
-	int wait = 1, said = 0, full_said = 0;
+	int wait = 1, said = 0, fails = 0, full_said = 0;
 	while (hr_on) {
 		/* the computer's key links it (once), then vouches for this folder's key */
 		int up = hkRelaySignIn(&hrm) == 0;
@@ -26575,12 +27010,17 @@ static void *hrThread(void *arg) {
 		if (!bound || hkRelaySignIn(&hr) || !hr.acct[0] || hkRelayOpen(&hr)) {
 			hkRelayClose(&hr);
 			if (!hr_on) break;
-			if (!said++) aiAddHistory(&G_AI, "remote: can't reach your account right now, still trying (the here link works)");
+			const char *note = hrReachNote(0, &fails, &said);
+			if (note) aiAddHistory(&G_AI, note);
 			for (int i = 0; i < wait * 10 && hr_on; i++) cl_sleep_ms(100);
 			if (wait < 30) wait *= 2;
 			continue;
 		}
 		wait = 1;
+		{
+			const char *note = hrReachNote(1, &fails, &said);
+			if (note) aiAddHistory(&G_AI, note);
+		}
 		hrPostName();
 		/* The sessions went with the old link and the pages were not told: one
 		   mid-turn kept "working" (its "done" went down the dead link) and held
@@ -26694,7 +27134,7 @@ static int clServeMode(aiData *data, const char *dir) {
 	printf("  provider %s · model %s\n",
 	       hkProviderLabel(), E.ai_model ? E.ai_model : "—");
 #ifdef HS_EMBEDDED
-	printf("  ui       %s\n", HS.web_dir ? HS.web_dir : "embedded");
+	printf("  ui       %s\n", HS.web_dir ? HS.web_dir : "built in, hako-studio " HAKO_WEB_STUDIO);
 #else
 	printf("  ui       %s\n", HS.web_dir ? HS.web_dir : "none (API only — make WEB=1, or --web <dir>)");
 #endif
@@ -26970,6 +27410,7 @@ static int clRepl(aiData *data) {
 	g_main_thread = pthread_self();
 	g_main_thread_set = 1;
 	clWinchInstall();
+	clTermBgProbe();         /* before anything reads a key: the band under your lines */
 	hkBootMark("repl entered");
 	hkHealLocalModel();
 	hkBootMark("heal local model");
@@ -27029,7 +27470,7 @@ static int clRepl(aiData *data) {
 			n = (int)strlen(line);
 			from_remote = 1;                 /* its images come by /api/image, never by a path on this disk */
 			from_agent = kind == HK_IN_AGENT;
-			if (!from_agent) hkLogMessage("system", "remote: the next line came from a remote device");
+			if (!from_agent) hkLogMessage("system", HK_REMOTE_NOTE);
 		} else {
 			hk_line_wait = 1;
 			n = clReadLineRaw(prompt, line, sizeof(line));

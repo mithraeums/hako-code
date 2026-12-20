@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako-code/releases"><img src="https://img.shields.io/badge/version-v0.4.7-ece7da?style=flat-square&labelColor=14130f" alt="v0.4.7"/></a>
+  <a href="https://github.com/mithraeums/hako-code/releases"><img src="https://img.shields.io/badge/version-v0.4.8-ece7da?style=flat-square&labelColor=14130f" alt="v0.4.8"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/C99-single%20file-ece7da?style=flat-square&labelColor=14130f" alt="C99 single file"/>
   <img src="https://img.shields.io/badge/providers-14-ece7da?style=flat-square&labelColor=14130f" alt="14 providers"/>
@@ -146,16 +146,21 @@ make asan                                 # ASan + UBSan build → ./hako_asan
 ```sh
 curl -fsSL https://mithraeums.github.io/hako.sh | sh       # the agent
 curl -fsSL https://mithraeums.github.io/install.sh | sh    # the whole suite: agent, editor, engine
+nix profile install github:mithraeums/hako-code            # with Nix (or nix run)
 ```
 
-Detects OS and arch, downloads the latest release, verifies the sha256 sidecar, drops `hako` into `/usr/local/bin` (or `~/.local/bin`). Where there is no release binary (iSh is 32-bit x86), it builds from source instead (`apk add build-base git curl` first). No package manager. No daemon. No telemetry.
+```powershell
+irm https://mithraeums.github.io/hako.ps1 | iex            # Windows, in PowerShell
+```
+
+Detects OS and arch, downloads the latest release, verifies the sha256 sidecar, drops `hako` into `/usr/local/bin` (or `~/.local/bin`). Where there is no release binary (iSh is 32-bit x86), it builds from source instead (`apk add build-base git curl` first). On Windows it puts `hako.exe` in `%USERPROFILE%\.hako\bin`, beside the engine, and adds that folder to your PATH. No daemon. No telemetry.
 
 <table align="center">
   <tr>
     <td align="center"><b>macOS</b><br/><sub>universal2 · arm64 + x86_64</sub></td>
     <td align="center"><b>Linux</b><br/><sub>x86_64 · arm64</sub></td>
     <td align="center"><b>FreeBSD</b><br/><sub>x86_64</sub></td>
-    <td align="center"><b>Windows</b><br/><sub>x86_64 · MinGW</sub></td>
+    <td align="center"><b>Windows</b><br/><sub>x86_64 · PowerShell install</sub></td>
     <td align="center"><b>iSh</b><br/><sub>i686 · built from source</sub></td>
   </tr>
 </table>
@@ -273,6 +278,7 @@ others'. Unknown keys are left alone. The pickers write the one key they change,
 ai_provider=mithraeum        # or anthropic, openai, gemini, ollama, groq, … (:providers)
 ai_model=hako-sho
 theme=terminal               # the default: your terminal's own colors. code.theme=nord for hako only
+term_bg=auto                 # the shade under your lines: asked of the terminal, else the Mac's light or dark look; or dark, light, #rrggbb, off
 theme.mine.base=nord         # a custom theme: a preset to start from,
 theme.mine.accent=#b89656    # then any slot as #rrggbb, ansi0-15 or default
 voice=0                      # 1 reads each finished reply aloud (voice_rate, voice_cmd)
@@ -374,7 +380,16 @@ Browse the catalog: [mithraeums/skills](https://github.com/mithraeums/skills).
 
 ## Change Log
 
-### Latest: v0.4.7
+### Latest: v0.4.8
+
+- **Windows that starts.** The Windows release now starts on a stock Windows. It needed a file only build machines have, and the release checks had a copy. A PowerShell line installs it, and the bar's mark reads in the old console.
+- **Updates that update.** `hako --update` works again everywhere, on Windows too. A copy from Homebrew, Nix, an Arch package or winget is left to that manager, and hako tells you its update command.
+- **Install your way.** `irm https://mithraeums.github.io/hako.ps1 | iex` on Windows, `nix profile install github:mithraeums/hako-code` with Nix.
+- **Claude through a router, cached.** Claude through Nous or OpenRouter is prompt cached now, so a long tool turn no longer pays for the whole chat at full price every step.
+- **A phone in a shared session.** It is told plainly that a new chat starts at the desk. The desk no longer repeats the refusal, and hears when the account link comes back.
+- **Resumed chats read right.** No old sign-in or update lines, and no `u00e9` in place of an é.
+
+### v0.4.7
 
 - **ChatGPT keeps working.** With a ChatGPT sign-in, GPT gets hako's tools as real function calls, so a task runs to the end instead of stopping after each step to say what it would do next.
 - **Room to work.** A cloud model gets up to 100 tool steps a turn (a local model keeps 25), and Claude and GPT-5 write a big file in one reply. hako says when your plan's window passes 80 and 90 percent, and when a rate limit lifts.
