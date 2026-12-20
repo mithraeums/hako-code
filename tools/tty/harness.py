@@ -29,6 +29,19 @@ os.environ.setdefault("HAKO_RELAY_URL", "http://127.0.0.1:9")   # nor the live r
 HOME, PROJ, FAKE_LOG = (os.path.join(WORK, d) for d in ("home", "proj", "fake.log"))
 COLS, ROWS = int(os.environ.get("COLS", 100)), int(os.environ.get("ROWS", 40))
 for _k in ("TERM_PROGRAM", "HAKO_STATUS"): os.environ.pop(_k, None)   # run from Rex or not, the same bytes (§status sets it)
+# The Mac's light or dark look, as `defaults` gives it: hako's band reads it when the terminal
+# does not say its ground (3t). A stand-in, so a run does not follow this Mac's own look: the
+# file LOOK says dark or light, and no file is a look not known (as if there were no defaults)
+LOOK, LOOKBIN = os.path.join(WORK, "look"), os.path.join(WORK, "lookbin")
+os.makedirs(LOOKBIN)
+open(os.path.join(LOOKBIN, "defaults"), "w").write("""#!/bin/sh
+case "$(cat "$FAKE_LOOK" 2>/dev/null)" in
+dark) echo Dark ;;
+light) echo "The domain/default pair of (kCFPreferencesAnyApplication, AppleInterfaceStyle) does not exist" >&2; exit 1 ;;
+*) exit 127 ;;
+esac
+""")
+os.chmod(os.path.join(LOOKBIN, "defaults"), 0o755)
 ok = True
 def check(cond, what, dump=None):
     global ok
@@ -50,18 +63,21 @@ def fresh(files=(), auto=True):
     if os.path.exists(FAKE_LOG): os.remove(FAKE_LOG)
 
 class Run:
-    def __init__(self, engine="fakehakm.py"):
+    def __init__(self, engine="fakehakm.py", answer=None, ahead=b""):
         # HistoryScreen, not Screen: a plain Screen DISCARDS rows that scroll off,
         # which is exactly where a duplicated chat hides. Three 'fixes' shipped
         # green against a Screen while the user was looking at the scrollback.
         self.screen = pyte.HistoryScreen(COLS, ROWS, history=4000)
         self.stream = pyte.ByteStream(self.screen)
         self.raw = b""; self.snaps = []
+        self.answer = answer                 # what the terminal says when hako asks for its colors
+        self.ahead = ahead                   # keys typed while it is asked, before its answer lands
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(PROJ)
             env = dict(os.environ, HOME=HOME, HAKO_HAKM=os.path.join(HERE, engine), FAKE_LOG=FAKE_LOG,
-                       TERM="xterm-256color", COLORTERM="truecolor", HAKO_TRUECOLOR="1")
+                       TERM="xterm-256color", COLORTERM="truecolor", HAKO_TRUECOLOR="1",
+                       PATH=LOOKBIN + os.pathsep + os.environ.get("PATH", ""), FAKE_LOOK=LOOK)
             os.execve(HAKO, [HAKO], env)
         self.pid, self.fd = pid, fd
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
@@ -78,6 +94,7 @@ class Run:
                 except OSError: return False
                 if not data: return False
                 self.raw += data; self.stream.feed(data); self.snaps.append(list(self.screen.display))
+                if self.answer and b"\x1b]11;?" in self.raw: os.write(self.fd, self.ahead + self.answer); self.answer = None
                 self.in_frame = self.raw.rfind(b"\x1b[?2026h") > self.raw.rfind(b"\x1b[?2026l")   # a marker split across reads counts once it is whole
                 last = time.time(); busy = True
             elif busy and idle_cb and time.time() - last >= idle:
@@ -786,6 +803,22 @@ pp = subprocess.run([HAKO, "-p", "hi", "--output-format", "json"], capture_outpu
 out = pp.stdout.decode("utf-8", "replace") + pp.stderr.decode("utf-8", "replace")
 check("hakm.sh" in out and "cd hako" not in out, "no engine at all: the error gives the installer, not a source build")
 
+# ---- 3r2. An engine on another frame wire is named before a frame goes to it
+# (12-09): hakm says its wire in `hakm --version` ("wire 1"; none = 1), and a
+# mismatch read as "no local engine answered" or a garbled reply.
+fresh()
+fake = os.path.join(HERE, "fakehakm.py")
+def wire_run(w):
+    pp = subprocess.run([HAKO, "-p", "hi", "--output-format", "json"], capture_output=True, cwd=PROJ,
+                        env=dict(os.environ, HOME=HOME, HAKO_HAKM=fake, FAKE_WIRE=w, FAKE_LOG=FAKE_LOG), timeout=30)
+    return pp.stdout.decode("utf-8", "replace") + pp.stderr.decode("utf-8", "replace")
+out = wire_run("2")
+check("wire 2" in out and ":update" in out, "an engine on a newer wire is named, with what to update")
+if "wire 2" not in out: print("       " + out[-400:].replace("\n", "\n       "))
+check(not os.path.exists(FAKE_LOG) or not open(FAKE_LOG).read(), "and no frame was sent to it")
+out = wire_run("none")
+check("wire" not in out and "Error" not in out, "an engine from before the number speaks wire 1, as before")
+
 # ---- 3s. A menu comes and goes without a trace: no echoed command, no
 # "theme: unchanged", nothing in scrollback. :login opens the sign-ins; API keys
 # sit one level down, named for who bills you.
@@ -1304,6 +1337,74 @@ check(any("ran past its time limit" in l for l in r.all_lines()) and time.time()
       "a subagent past its time limit is stopped (%.0fs)" % (time.time() - t0), r)
 os.environ.pop("HAKO_SUB_SECS")
 r.close()
+
+# ---- 3t. your lines on a band of their own (12-13, the user: "distinguish everything a lot
+# better"). Its shade comes from the terminal's ground, asked once at start; a terminal that
+# does not say gets no band (a dark band on a light ground would hide the text)
+def user_row(r, text):
+    rows = sorted(r.screen.buffer)
+    for y in rows:
+        line = "".join(r.screen.buffer[y][x].data for x in range(COLS))
+        if line.startswith("\u203a") and text in line: return y, line
+    return None, ""
+def bg_at(r, y, x): return r.screen.buffer[y][x].bg
+fresh()
+r = Run(answer=b"\x1b]10;rgb:d4d4/d4d4/d4d4\x1b\\\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\\x1b[?62;22c")
+r.wait_for("Trust this directory", 10); r.send("y\r"); r.wait_for("\u25b6\u25b6", 10)
+r.send("hello band\r"); r.wait_for("worked for", 20); settle(r)
+y, line = user_row(r, "hello band")
+check(y is not None and bg_at(r, y, 0) == "353535" and bg_at(r, y, COLS - 1) == "353535",
+      "your line sits on a band across the row, a shade lighter than a dark ground (%s .. %s)"
+      % ((bg_at(r, y, 0), bg_at(r, y, COLS - 1)) if y is not None else ("no row", "")), r)
+check(y is not None and r.screen.buffer[y][3].bold, "and in bold", r)
+check(y is not None and bg_at(r, y + 1, 0) == "default", "the reply under it is not on the band", r)
+r.send("and again\r"); r.wait_for("and again", 20); r.wait_for("worked for", 20); settle(r)
+y2, _ = user_row(r, "and again")
+above = "".join(r.screen.buffer[y2 - 1][x].data for x in range(COLS)).strip() if y2 else "x"
+check(y2 is not None and above == "", "a new turn has room above it (%r)" % above, r)
+r.send("\x1b]11;rgb:0000/0000/0000\x07"); r.pump(0.5); r.send("zq"); r.pump(0.5)
+check(any(l.startswith("> zq") for l in r.screen.display) and not any("rgb" in l for l in r.screen.display),
+      "a color answer arriving late is swallowed, not typed", r)
+r.close()
+fresh()                                      # keys typed while the terminal is asked: the asking read them and threw them away
+r = Run(answer=b"\x1b]10;rgb:d4d4/d4d4/d4d4\x1b\\\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\\x1b[?62;22c", ahead=b"y\r")
+check(r.wait_for("\u25b6\u25b6", 10, fatal=False) and any("trusted." in l for l in r.lines()),
+      "keys typed while hako asks the terminal its colors still reach it: the trust prompt took the y typed then", r)
+r.close()
+fresh()                                      # and an arrow key, an escape sequence like the answers around it
+r = Run(answer=b"\x1b]10;rgb:d4d4/d4d4/d4d4\x1b\\\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\\x1b[?62;22c", ahead=b"\x1b[A\r")
+check(r.wait_for("\u25b6\u25b6", 10, fatal=False) and any("trusted." in l for l in r.lines()),
+      "an arrow key typed then is kept whole: up to yes, enter", r)
+r.close()
+r = start()                                  # this terminal never says its ground
+r.send("hello plain\r"); r.wait_for("worked for", 20); settle(r)
+y, _ = user_row(r, "hello plain")
+check(y is not None and bg_at(r, y, 0) == "default" and bg_at(r, y, COLS - 1) == "default",
+      "a terminal that does not say its ground, on a machine whose look is not known, gets no band", r)
+r.close()
+fresh(); open(os.path.join(HOME, ".hakorc"), "a").write("term_bg=light\n")
+r = Run(); r.wait_for("Trust this directory", 10); r.send("y\r"); r.wait_for("\u25b6\u25b6", 10)
+r.send("hello light\r"); r.wait_for("worked for", 20); settle(r)
+y, _ = user_row(r, "hello light")
+check(y is not None and bg_at(r, y, 0) == "e6e6e6" and b"\x1b]11;?" not in r.raw,
+      "term_bg in the rc sets the band, a shade darker on a light ground, and nothing is asked", r)
+r.close()
+if sys.platform == "darwin":                 # Rex says no color; on auto it turns with the Mac (12-20)
+    fresh(); open(LOOK, "w").write("dark")
+    r = start()
+    r.send("hello dusk\r"); r.wait_for("worked for", 20); settle(r)
+    y, _ = user_row(r, "hello dusk")
+    check(y is not None and bg_at(r, y, 0) == "343434" and bg_at(r, y, COLS - 1) == "343434",
+          "a terminal that does not say its ground, on a Mac in dark mode: the band a shade lighter than dark (%s)"
+          % (bg_at(r, y, 0) if y is not None else "no row"), r)
+    open(LOOK, "w").write("light"); time.sleep(2.2)
+    r.send("hello dawn\r"); r.wait_for("hello dawn", 20); r.wait_for("worked for", 20); settle(r)
+    y2, _ = user_row(r, "hello dawn")
+    check(y2 is not None and bg_at(r, y2, 0) == "e6e6e6",
+          "the Mac turned light: your next line is on a band a shade darker than light (%s)"
+          % (bg_at(r, y2, 0) if y2 is not None else "no row"), r)
+    r.close()
+    os.remove(LOOK)
 
 shutil.rmtree(WORK, ignore_errors=True)
 print("RESULT:", "PASS" if ok else "FAIL"); sys.exit(0 if ok else 1)

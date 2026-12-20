@@ -17,6 +17,10 @@ no weights, no model and no GPU. The reply is chosen by the LAST user message:
 Every frame received is appended to $FAKE_LOG, so a test can see what the
 model was given (e.g. that a resumed session carried its <observation>s)."""
 import os, sys, time
+if "--version" in sys.argv[1:]:                # how hakm says its frame wire (FAKE_WIRE=none: an engine from before)
+    w = os.environ.get("FAKE_WIRE", "1")
+    print("hakm v0.0.0-fake%s (build fake)" % ("" if w == "none" else " wire " + w))
+    sys.exit(0)
 log = open(os.environ.get("FAKE_LOG", "/dev/null"), "a")
 inp, out = sys.stdin.buffer, sys.stdout.buffer
 def reply_for(last, system=""):

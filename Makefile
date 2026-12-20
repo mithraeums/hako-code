@@ -28,27 +28,22 @@ ICON_DIR = icon
 SRC      = hako.c
 BIN      = hako
 
-# The embedded hako studio bundle (UI + home-screen icon), generated from
-# hako-studio by `make embed` there. A prerequisite, not just an include: without
-# it a UI or icon change silently kept shipping the previous build's bundle.
-WEB_H     := $(wildcard hako_web.h)
-
-# hako_web.h is generated, and generated files that are committed go stale. It
-# is committed anyway so a clone of this repo alone builds a binary with the UI
-# in it — no second repo, no network, no submodule. The drift is closed from the
-# other side instead: if a hako-studio checkout is next door, regenerate before
-# building, so the two can never disagree on a machine that has both.
-STUDIO_UI := $(wildcard ../hako-studio/index.html)
+# The embedded hako studio bundle (UI + home-screen icon): one named hako-studio
+# release, committed so a clone of this repo alone builds a binary with the UI in
+# it (no second repo, no network, no submodule). It changes only when this repo
+# takes another release on purpose:
+#
+#   make studio TAG=v0.2.6     the page of that tag in ../hako-studio
+#
+# A build never takes the page from a studio checkout next door (12-09: every
+# studio edit changed this repo, and its gate failed until the page was copied
+# in). Any page runs off disk with `hako --serve --web <dir>`, no rebuild.
+WEB_H      := $(wildcard hako_web.h)
+STUDIO_DIR ?= ../hako-studio
 ifeq ($(WEB),1)
 CFLAGS += -DHAKO_EMBED_WEB
 endif
-ifneq ($(STUDIO_UI),)
-ifeq ($(WEB),1)
-hako_web.h: $(STUDIO_UI) ../hako-studio/tools/embed.sh
-	@sh ../hako-studio/tools/embed.sh $(STUDIO_UI) $@ ../hako-studio/icon-180.png
-WEB_H := hako_web.h
-endif
-endif
+
 
 # Local hako-model inference runs through the standalone `hakm` engine binary as
 # a subprocess — NOT linked into this agent. The agent build is therefore plain
@@ -61,7 +56,10 @@ HAKM_DIR ?= ../hako
 ifeq ($(OS),Windows_NT)
     PLATFORM = windows
     BIN := hako.exe
-    LDLIBS += -lws2_32
+    # -static: MinGW's gcc links pthreads from libwinpthread-1.dll, which stock
+    # Windows lacks (12-10: every release hako.exe died on it, unseen by CI,
+    # whose PATH has Git's copy). tools/win-dlls.sh checks what it imports.
+    LDLIBS += -lws2_32 -static
 else
     UNAME_S := $(shell uname -s)
     ifeq ($(UNAME_S),Darwin)
@@ -81,7 +79,7 @@ ifeq ($(PLATFORM),macos)
     endif
 endif
 
-.PHONY: test-relay all hakm clean asan icons install uninstall sign win-check wasm-check themes-check test test-tty test-serve fuzz test-san
+.PHONY: test-relay all studio apart-test themes hakm clean asan icons install uninstall sign win-check wasm-check themes-check test test-tty test-pipe test-serve fuzz test-san
 # make deletes a target when its recipe is interrupted — which, with signing in
 # the recipe, meant Ctrl-C (or a hung codesign) destroyed a perfectly good binary.
 .PRECIOUS: $(BIN)
@@ -94,6 +92,20 @@ $(shell echo '$(HAKO_FLAGS)' | cmp -s - .hako.flags 2>/dev/null || { echo '$(HAK
 
 all: $(BIN)
 
+
+# take the page of another hako-studio release (see WEB_H above)
+studio:
+	@[ -n "$(TAG)" ] || { echo "usage: make studio TAG=vX.Y.Z"; exit 1; }
+	@git -C $(STUDIO_DIR) cat-file -e "$(TAG):index.html" 2>/dev/null || { echo "no $(TAG) in $(STUDIO_DIR): tag hako-studio first"; exit 1; }
+	@t=$$(mktemp -d "$${TMPDIR:-/tmp}/hako-studio.XXXXXX") || exit 1; \
+	for f in index.html icon-180.png tools/embed.sh; do git -C $(STUDIO_DIR) show "$(TAG):$$f" > "$$t/$${f##*/}" || { rm -rf "$$t"; exit 1; }; done; \
+	sh "$$t/embed.sh" "$$t/index.html" "$$t/web.h" "$$t/icon-180.png" >/dev/null && \
+	awk -v tag="$(TAG)" 'NR == 2 { sub(/, [0-9-]+ \*\//, ", hako-studio " tag " */"); print; print "#define HAKO_WEB_STUDIO \"" tag "\""; next } { print }' "$$t/web.h" > hako_web.h; \
+	s=$$?; rm -rf "$$t"; [ $$s = 0 ] && echo "hako_web.h: the page of hako-studio $(TAG)"
+
+# this repo builds and passes apart from its neighbors (tools/apart-test.sh)
+apart-test:
+	@sh tools/apart-test.sh
 
 # ---------- local-model engine (standalone subprocess, ollama-free) ----------
 # Builds the `hakm` engine CLI in $(HAKM_DIR) and installs it to ~/.hako/bin,
@@ -216,12 +228,17 @@ sign: $(BIN)
 # Unit tests for the search tools. Worth running on every target you can reach —
 # this is the code with the most platform surface in the agent, and the whole
 # point of it is that a 32-bit musl box behaves like the desk machine.
-# The THEMES block in hako.c is generated from the editor's table (hako-edit/tools/themes.py).
-THEMES_PY := $(wildcard ../hako-edit/tools/themes.py)
+# The THEMES block in hako.c is the editor's table (hako-edit/tools/themes.py),
+# taken on purpose with `make themes`: a theme the editor has and this repo does
+# not is a note in the check, not a failure.
+THEMES_PY ?= $(wildcard ../hako-edit/tools/themes.py)
+themes:
+	@[ -n "$(THEMES_PY)" ] || { echo "themes: needs a hako-edit checkout next door"; exit 1; }
+	@python3 $(THEMES_PY) agent
 themes-check:
-	@if [ -n "$(THEMES_PY)" ]; then python3 $(THEMES_PY) --check; else echo "themes: no ../hako-edit checkout — skipped"; fi
+	@if [ -n "$(THEMES_PY)" ]; then python3 $(THEMES_PY) --note agent; else echo "themes: no ../hako-edit checkout — skipped"; fi
 
-test: tools/tests.c $(SRC) themes-check
+test: tools/tests.c $(SRC) themes-check apart-test
 	$(CC) -O1 -Wall -Wextra -DHAKO_RELAY -Dmain=hako_cli_main -I. tools/tests.c -o $(TMP)/hako_tests $(LDLIBS)
 	@$(TMP)/hako_tests
 
@@ -308,6 +325,11 @@ win-check:
 # Needs python3 + pyte (pip install pyte). No weights, no network.
 test-tty: hako
 	HAKO_BIN="$(CURDIR)/hako" python3 tools/tty/harness.py
+
+# The --pipe wire as hake's Rei pane drives it (no model): hako serves it, so a
+# change that breaks the pane fails here (moved from hako-edit 12-09).
+test-pipe: hako
+	python3 tools/pipe-conformance.py "$(CURDIR)/hako"
 
 # The browser build (hako studio) is this same file compiled for wasm. Nothing
 # else compiles it, and it broke for two months unnoticed. Needs wasi-sdk

@@ -3,6 +3,35 @@
 All notable changes to hako-code. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project follows semver (`v0.1.x` is pre-1.0; expect breaking changes between minor versions).
 
+## [v0.4.8] - 2026-12-20
+
+### changed
+- `hako --serve` carries one named hako-studio release, taken on purpose with `make studio TAG=v...`, and says which as it starts (`ui  built in, hako-studio v0.2.5`). A build took the page from a studio checkout next door, so every studio edit changed this repo and failed its gate until the page was copied in. `--web <dir>` still serves any page off disk
+- the THEMES block is the editor's list taken on purpose (`make themes`): a theme hake has and hako does not is a note in `make test`, not a failure
+
+### added
+- `make test-pipe`, in the gate: the `--pipe` wire driven the way hake's Rei pane drives it. hako serves the wire, so a change that breaks the pane fails here; the check lived in hako-edit, whose gate built this repo's working tree to run it
+- hako asks the engine which frame wire it speaks (`hakm --version` says `wire 1`; a hakm that names none speaks 1) once per engine, and an engine on another wire is named before anything is sent to it, with which of the two to update. A mismatch read as "no local engine answered" or a garbled reply
+- `install.ps1`: hako on Windows in one line (`irm https://mithraeums.github.io/hako.ps1 | iex`), into `%USERPROFILE%\.hako\bin` beside hakm and onto your PATH, checked against the release's sha256. A running `hako.exe` (hake's code pane may have one open) is moved aside, not overwritten. Windows had the release zip only
+- `flake.nix`: `nix run github:mithraeums/hako-code`, or `nix profile install`, on Linux and macOS, studio built in and curl on its path
+- `tools/apart-test.sh` (in `make test`): the page is a named studio release and that release's bytes, a newer page next door is not built in, and an editor theme change is not a failure
+- your lines in the chat stand apart from hako's: a blank line before each, bold, on a band a shade off the terminal's ground across the row. hako asks the terminal its colors once as it starts (most say; one that does not, as Rex, takes the Mac's light or dark look on a Mac, read again as your lines come, so the band turns with a terminal that turns with the Mac; anywhere else it gets no band, since a dark band on a light ground would hide the text), or `term_bg=` in the rc sets it (dark, light, #rrggbb, off). A tool call's name is in bold, its argument not. An answer that comes after the start's short wait is swallowed, not typed into the line
+
+### fixed
+- Claude through Nous or OpenRouter was never prompt cached: a router caches only what a request marks, and hako marked nothing on the OpenAI wire, so every tool round paid the whole chat at full input price (one Opus turn of 27 tool calls took 94% of a Nous Plus day). The system prompt and the three newest messages are marked now, Anthropic's four, and `:usage` counts a router's cache reads and writes, so you can see it working
+- a resumed chat drew an old sign-in again (its code, "the code is on your clipboard"), an update notice for the hako it had replaced, and a "came from a remote device" line before each line sent from a phone. What `:login`, `:logout`, `:update` and `:usage` say is shown as it happens, here and on a remote device, and not saved with the chat; the log still records which lines came from a remote device, without drawing it
+- a resumed chat showed a colored note as `u001b[38;2;...m` text: the chat's log keeps control bytes as `\u` escapes and reading it back dropped the backslash. The same reader takes a model's tool arguments, so a `é` or an emoji sent escaped reached a file as `u00e9`. `\u` escapes now come back as the characters they stand for, an emoji's two halves as one
+- a phone in a shared terminal session that asked for another chat or a new one was told "only the desktop terminal can widen what the agent may do", as if it had asked for more power. It is told the chat is shared from its terminal, and that another chat, or a new one, starts there
+- a page and the Rei pane got a raw escape byte inside a note (`:color`'s), which is not valid JSON, so the page dropped that event. Color codes are left out of what goes down the wire, and any other control byte goes as a JSON escape
+- the Windows release never started on a stock Windows: MinGW's gcc took its threads from `libwinpthread-1.dll`, which Windows does not have, so `hako.exe` died before its first line (`0xC0000135`, nothing printed). Release CI passed because the runner's PATH has Git for Windows' copy of that DLL. It is linked in now (`-static`), `tools/win-dlls.sh` fails a release `.exe` that imports a DLL stock Windows lacks, and the Windows turn in CI runs on stock Windows' PATH
+- `hako --update` never got past "could not fetch latest release": GitHub sends its release JSON indented, a space after each colon, and the update looked for `"tag_name":"` with none. It reads the reply the way the bar's update check already did, and updates (hake's agent update runs it too)
+- on Windows `hako --update` wrote to a `/tmp` Windows lacks, quoted for a POSIX shell and could not overwrite its own running `.exe`. It hands the release to `install.ps1`, which checks the sha256, moves the running `hako.exe` aside and puts the new one in its folder
+- `:remote on` said "can't reach your account right now, still trying" on a single failed try, and never said when the account came back, so the line stayed the last word, and a later outage went unsaid. It waits out a blip (three tries, about three seconds), says "reached your account again" when it does, and tells each outage
+- the bar's mode mark drew as two boxes in Windows' console host (cmd and PowerShell before Windows 11), whose Consolas has no ▶. It is `>>` there; Windows Terminal and editors' terminals keep ▶▶
+- `hako --update` would replace a copy a package manager put down: pacman's `/usr/bin/hako` (or, with sudo, past it), the read-only Nix store, a Homebrew or winget copy those managers would no longer know. It names the manager and its update command (`brew upgrade hako`) instead, and `:update` says the same
+- GPT-6 on an OpenAI key, and Claude or GPT-6 through Nous or OpenRouter, could write only about 4,000 tokens a reply, their thinking included: hako gave the long room (32,000) to names starting `gpt-5` and to Claude on Anthropic's own API, so a long answer stopped short and a file Opus wrote through Nous was split over several rounds, each paying for the chat again. A router's `anthropic/` or `openai/` in front of the name no longer hides the model
+- GitHub Models answered nothing: GitHub moved it to `models.github.ai` and its old host is gone. hako talks to the new one, lists models from its catalog (their names carry the maker now, `openai/gpt-4.1-mini`), and a login saved with the old host moves over by itself
+
 ## [v0.4.7] - 2026-12-06
 
 ### added

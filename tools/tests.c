@@ -329,7 +329,7 @@ static void pipe_tests(void) {
 	ck(fd.message_count == 4 && strstr(fd.messages[3].content, "\"tool_call_id\":\"call_2\""), "and its result answers that id");
 	ck(fd.message_count == 4 && strstr(fd.messages[2].content, "BETA"), "the call with broken arguments still ran (read what it could)");
 	E.ai_provider_type = AI_PROVIDER_OPENAI;
-	char *wire = aiBuildMessagesJson(&fd, 0);
+	char *wire = aiBuildMessagesJson(&fd, 0, 0);
 	ck(wire && hkJsonSkip(wire, 0) && !*hkJsonSkip(wire, 0), "the request built from them is valid JSON");
 	free(wire);
 	/* the same turn for ChatGPT's Responses API (12-03: GPT stopped after every
@@ -338,7 +338,7 @@ static void pipe_tests(void) {
 	aiPushMessageBody(&fd, "assistant", "\"content\":\"Reading it now.\",\"tool_calls\":[{\"id\":\"c9\","
 		"\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a\\\\\\\"b\\\"}\"}}]");
 	aiPushMessageBody(&fd, "tool", "\"tool_call_id\":\"c9\",\"content\":\"line1\\nline2\"");
-	wire = aiBuildMessagesJson(&fd, 1);
+	wire = aiBuildMessagesJson(&fd, 1, 0);
 	ck(wire && hkJsonSkip(wire, 0) && !*hkJsonSkip(wire, 0), "the Responses input built from them is valid JSON");
 	cknot(wire, "\"tool_calls\"", "no chat-completions tool_calls in the Responses input");
 	cknot(wire, "\"role\":\"tool\"", "and no tool role");
@@ -797,6 +797,41 @@ static void resume_tests(void) {
 	clCleanupAI(&a);
 	free(hk_resume_notes); hk_resume_notes = NULL;
 
+	/* 12-07: a resumed chat drew an old Nous sign-in ("the code is on your clipboard"), "hako
+	   0.4.6, and 0.4.7 is out" on 0.4.7, and a "came from a remote device" before each phone line */
+	E.session_id = strdup("resumelive");
+	hkLogMessage("user", "hi");
+	hkLogMessage("system", HK_REMOTE_NOTE);
+	hkLogMessage("user", "from the phone");
+	ck(hkSlashLiveOnly(":login nous") && hkSlashLiveOnly(":update") && hkSlashLiveOnly("/usage")
+	   && !hkSlashLiveOnly(":name x") && !hkSlashLiveOnly(":updates") && !hkSlashLiveOnly("update"),
+	   "live notes: sign-in, update and usage are for the moment, other commands are not");
+	memset(&a, 0, sizeof a);
+	clInitAI(&a);
+	hk_live_only = 1;
+	aiAddHistory(&a, "the code is on your clipboard");
+	hk_live_only = 0;
+	aiAddHistory(&a, "chat named: x");
+	ck(a.history_count >= 2 && !strcmp(a.history[a.history_count - 2], "the code is on your clipboard"),
+	   "live notes: still shown here (and so on a remote device) as they happen");
+	clCleanupAI(&a);
+	hkSessionLogPath(path, sizeof path);
+	char *t = hkReadFileAll(path, 1 << 20);
+	cknot(t, "on your clipboard", "live notes: a sign-in's steps are not saved with the chat");
+	ckstr(t, "chat named: x", "live notes: other notes are, as before");
+	ckstr(t, HK_REMOTE_NOTE, "live notes: the log still records which lines came from a remote device");
+	free(t);
+	memset(&a, 0, sizeof a);
+	clInitAI(&a);
+	hkLoadHistoryTail(&a, AI_HISTORY_MAX, 40);
+	int remote_rows = 0, phone_line = 0;
+	for (int i = 0; i < a.history_count; i++) {
+		if (a.history[i] && !strcmp(a.history[i], HK_REMOTE_NOTE)) remote_rows++;
+		if (a.history[i] && !strcmp(a.history[i], "from the phone")) phone_line++;
+	}
+	ck(remote_rows == 0 && phone_line == 1, "live notes: a resumed chat shows the phone's line without the record before it");
+	clCleanupAI(&a);
+
 	/* a model's line for another hako: where it starts and stops */
 	{
 		char to[24];
@@ -1100,6 +1135,78 @@ static void session_id_tests(void) {
 	free(E.session_id); E.session_id = was;
 }
 
+/* 12-07: a resumed chat showed "chat color: u001b[38;2;150;110;190mpurple": the session log
+   keeps control bytes as \u escapes and the loader dropped the backslash. The same decoder
+   reads tool arguments, so a model's café reached a file as "cafu00e9" */
+/* --- your lines' band: its shade from what the terminal says of its colors (12-13) --- */
+static void band_tests(void) {
+	unsigned v = 0;
+	ck(clParseOscRgb("\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\", &v) && v == 0x1e1e1e, "band: a four-digit answer");
+	ck(clParseOscRgb("rgb:f/8/0", &v) && v == 0xff8800, "band: a one-digit answer scales to a byte");
+	ck(clParseOscRgb("rgb:ffff/0000/8080", &v) && v == 0xff0080, "band: each part on its own");
+	ck(!clParseOscRgb("rgb:12/34", &v) && !clParseOscRgb("rgb:zz/00/00", &v) && !clParseOscRgb(NULL, &v), "band: a broken answer is no color");
+	int tc = cl_truecolor; cl_truecolor = 1;
+	hk_term_bg = hk_term_fg = HK_NO_RGB;
+	clTermColorsFrom("\x1b]10;rgb:d4d4/d4d4/d4d4\x1b\\\x1b]11;rgb:1e1e/1e1e/1e1e\x07\x1b[?62;22c");
+	ck(hk_term_bg == 0x1e1e1e && hk_term_fg == 0xd4d4d4, "band: ink and ground read from one reply");
+	clBandFrom(hk_term_bg, hk_term_fg);
+	ck(!strcmp(cl_band, "\x1b[48;2;53;53;53m"), "band: a little of the ink over a dark ground");
+	clBandFrom(0x1e1e1e, HK_NO_RGB);
+	ck(!strcmp(cl_band, "\x1b[48;2;59;59;59m"), "band: no ink said, white over a dark ground");
+	hkTermBgSet("light");
+	ck(!strcmp(cl_band, "\x1b[48;2;230;230;230m") && hk_term_bg_rc, "band: term_bg=light, a shade darker, and no asking");
+	hkTermBgSet("#102030");
+	ck(hk_term_bg == 0x102030 && cl_band[0], "band: term_bg=#rrggbb");
+	hkTermBgSet("off");
+	ck(!cl_band[0] && hk_term_bg_rc, "band: term_bg=off, none");
+	clBandFrom(HK_NO_RGB, HK_NO_RGB);
+	ck(!cl_band[0], "band: a ground not known, no band");
+	cl_truecolor = 0; clBandFrom(0x1e1e1e, 0xd4d4d4);
+	ck(!strncmp(cl_band, "\x1b[48;5;", 7), "band: 256 colors where truecolor is not");
+	hkTermBgSet("auto");
+	ck(!hk_term_bg_rc, "band: term_bg=auto asks again");
+	cl_truecolor = tc; cl_band[0] = '\0'; hk_term_bg = hk_term_fg = HK_NO_RGB;
+}
+
+static void json_unicode_tests(void) {
+	struct { const char *in, *want, *what; } t[] = {
+		{ "a\\u001b[0mb",    "a\x1b[0mb",          "json \\u: a control byte comes back" },
+		{ "caf\\u00e9",      "caf\xC3\xA9",        "json \\u: a two-byte character" },
+		{ "\\u2014",         "\xE2\x80\x94",       "json \\u: a three-byte character" },
+		{ "\\ud83d\\ude00",  "\xF0\x9F\x98\x80",   "json \\u: a surrogate pair is one character" },
+		{ "x\\ud83dy",       "x\xEF\xBF\xBDy",     "json \\u: a lone surrogate is a replacement mark" },
+		{ "\\u0000",         "\\u0000",            "json \\u: NUL stays as written" },
+		{ "\\u12",           "\\u12",              "json \\u: a short escape stays as written" },
+		{ "\\uZZZZ",         "\\uZZZZ",            "json \\u: a broken escape stays as written" },
+		{ "\\\\u00e9",       "\\u00e9",            "json \\u: an escaped backslash is not an escape" },
+		{ "\\b\\f",          "\b\f",               "json: backspace and form feed" },
+	};
+	for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+		char *u = hkJsonUnescape(t[i].in, (int)strlen(t[i].in));
+		ck(u && !strcmp(u, t[i].want), t[i].what);
+		free(u);
+	}
+	const char *note = "chat color: \x1b[38;2;150;110;190mpurple\x1b[0m";
+	char esc[256]; hkJsonEscapeInto(note, esc, sizeof esc);
+	char *back = hkJsonUnescape(esc, (int)strlen(esc));
+	ck(back && !strcmp(back, note), "json: a colored note survives the session log and resume");
+	free(back);
+	/* the same note live, to a page or the Rei pane: a raw ESC made the event invalid JSON */
+	char pe[256];
+	clPipeEscape(note, pe, sizeof pe);
+	ck(!strcmp(pe, "chat color: purple"), "pipe: a note goes without its color codes");
+	clPipeEscape("a\x01" "b\x1b" "c", pe, sizeof pe);
+	ck(!strcmp(pe, "a\\u0001b\\u001bc"), "pipe: any other control byte is a JSON escape, never raw");
+	clPipeEscape("x\x1b[31", pe, sizeof pe);
+	ck(!strcmp(pe, "x\\u001b[31"), "pipe: an unfinished color code is escaped, not dropped");
+	char small[8];
+	clPipeEscape("\x01\x02", small, sizeof small);
+	ck(!strcmp(small, "\\u0001"), "pipe: an escape that does not fit is left out whole");
+	char *v = aiExtractStringValue("caf\\u00e9 \\\"ok\\\"\",\"next\":1");
+	ck(v && !strcmp(v, "caf\xC3\xA9 \"ok\""), "json: a provider string decodes \\u and stops at its quote");
+	free(v);
+}
+
 /* 12-05: signing in to Anthropic from an iPad, a code from an older sign-in link was sent
    with the newest attempt's PKCE verifier and refused ("Code challenge failed"); the link's
    state is its own verifier, so the pasted code's #state is the one to send */
@@ -1172,6 +1279,14 @@ static void usage_tests(void) {
 	ck(hkOutputCap(AI_PROVIDER_ANTHROPIC, "claude-3-5-sonnet-latest") == 4096, "output: an old Claude keeps the old size");
 	ck(hkOutputCap(AI_PROVIDER_OPENAI, "gpt-5.5") == 32000, "output: GPT-5, 32000");
 	ck(hkOutputCap(AI_PROVIDER_OPENAI, "llama-3.3-70b-versatile") == 4096, "output: another host's model keeps 4096");
+	ck(hkOutputCap(AI_PROVIDER_OPENAI, "gpt-6.1-sol") == 32000, "output: GPT-6, 32000 (it had 4096, thinking included)");
+	ck(hkOutputCap(AI_PROVIDER_OPENAI, "openai/gpt-6.2-sol") == 32000, "output: GPT-6 through a router, 32000");
+	ck(hkOutputCap(AI_PROVIDER_OPENAI, "anthropic/claude-opus-5.5") == 16000, "output: Claude through Nous or OpenRouter, whole, 16000");
+	E.ai_stream = 1;
+	ck(hkOutputCap(AI_PROVIDER_OPENAI, "anthropic/claude-opus-5.5") == 32000, "output: and streamed, 32000");
+	ck(hkOutputCap(AI_PROVIDER_OPENAI, "anthropic/claude-3.5-sonnet") == 4096, "output: an old Claude through a router keeps 4096");
+	ck(hkOutputCap(AI_PROVIDER_OPENAI, "openai/gpt-oss-120b") == 4096, "output: gpt-oss keeps 4096");
+	ck(hkOutputCap(AI_PROVIDER_OPENAI, "gpt-4.1") == 4096, "output: GPT-4 keeps 4096");
 	E.ai_provider_type = was_t; E.ai_stream = was_s; E.ai_oauth_provider = was_p;
 
 	aiData d;
@@ -2290,11 +2405,38 @@ static void rc_unified_tests(void) {
 		ck(hkSlashRefusedRemote(":resume abc123") && hkSlashRefusedRemote(":session new") && hkSlashRefusedRemote(":sessions clear all")
 		   && hkSlashRefusedRemote(":join sho2") && !hkSlashRefusedRemote(":say hi") && !hkSlashRefusedRemote(":agents"),
 		   "remote on: a device cannot switch the terminal's chat, start another or clear the past ones");
+		ck(hkSlashRefusedRemote(":resume abc123") == 2 && hkSlashRefusedRemote(":session new") == 2 && hkSlashRefusedRemote(":auto") == 1,
+		   "remote on: and is told so, not that it asked to widen what the agent may do (12-10)");
 		ck(!hkSlashRefusedRemote(":session") && !hkSlashRefusedRemote(":sessions") && !hkSlashRefusedRemote(":clear"),
 		   "remote on: but can see this chat, and clear it");
 		hs_attached = 0;
 		ck(!hkSlashRefusedRemote(":resume abc123"), "a headless --serve: the page picks the chat");
 		hs_attached = was;
+	}
+	ck(hkInstalledBy("/opt/homebrew/Cellar/hako/0.4.8/bin/hako") && hkInstalledBy("/home/linuxbrew/.linuxbrew/Cellar/hako/0.4.8/bin/hako")
+	   && hkInstalledBy("/nix/store/abc-hako-0.4.8/bin/.hako-wrapped") && hkInstalledBy("/usr/bin/hako")
+	   && hkInstalledBy("C:\\Users\\a\\scoop\\apps\\hako\\current\\hako.exe")
+	   && hkInstalledBy("C:\\Users\\a\\AppData\\Local\\Microsoft\\WinGet\\Links\\hako.exe"),
+	   "--update leaves a package manager's hako to it (12-10: it would overwrite pacman's /usr/bin)");
+	ck(!hkInstalledBy("/usr/local/bin/hako") && !hkInstalledBy("/home/a/.local/bin/hako")
+	   && !hkInstalledBy("C:\\Users\\a\\.hako\\bin\\hako.exe") && !hkInstalledBy("/Users/a/.hako/bin/hako"),
+	   "and still replaces one the installers put down");
+	{
+		int f = 0, sd = 0;
+		const char *a = hrReachNote(0, &f, &sd), *b = hrReachNote(1, &f, &sd);
+		ck(!a && !b, "remote: one failed try, then the account: nothing said (12-10: a blip printed \"can't reach\")");
+		const char *n1 = hrReachNote(0, &f, &sd), *n2 = hrReachNote(0, &f, &sd), *n3 = hrReachNote(0, &f, &sd), *n4 = hrReachNote(0, &f, &sd);
+		ck(!n1 && !n2 && n3 && strstr(n3, "can't reach") && !n4, "remote: a real outage is said once, on the third try");
+		const char *back = hrReachNote(1, &f, &sd), *again = hrReachNote(1, &f, &sd);
+		ck(back && strstr(back, "again") && !again, "remote: and that the account is back, once (it never said)");
+		hrReachNote(0, &f, &sd); hrReachNote(0, &f, &sd);
+		const char *n5 = hrReachNote(0, &f, &sd);
+		ck(n5 && strstr(n5, "can't reach"), "remote: a later outage is told too");
+	}
+	{
+		char *t = hkExtractJsonString("{\n  \"url\": \"x\",\n  \"tag_name\": \"v0.4.7\",\n  \"name\": \"v0.4.7\"\n}", "tag_name");
+		ck(t && !strcmp(t, "v0.4.7"), "--update reads GitHub's indented release JSON (12-10: it never matched \"tag_name\": with a space)");
+		free(t);
 	}
 	hs_remote = 0;
 }
@@ -2603,6 +2745,85 @@ static void catalog_tests(void) {
 		free(E.ai_endpoint); free(E.ai_model); free(E.ai_api_key);
 		E.ai_endpoint = ep0; E.ai_model = m0; E.ai_api_key = k0; E.ai_tools_enabled = t0;
 	}
+	/* GitHub Models moved to models.github.ai: the old azure host is gone (NXDOMAIN 12-20),
+	   so every GitHub Models request failed, a login saved with it included */
+	{
+		aiData d;
+		memset(&d, 0, sizeof(d));
+		pthread_mutex_init(&d.lock, NULL);
+		d.system_prompt = strdup("s");
+		aiPushMessage(&d, "user", "hi");
+		char *ep0 = E.ai_endpoint, *m0 = E.ai_model, *k0 = E.ai_api_key, *o0 = E.ai_oauth_provider;
+		int t0 = E.ai_tools_enabled;
+		E.ai_provider_type = AI_PROVIDER_OPENAI; E.ai_tools_enabled = 0;
+		E.ai_model = strdup("openai/gpt-4.1-mini"); E.ai_api_key = strdup("gho_FAKE_test");
+		E.ai_oauth_provider = strdup("github-models");
+		const char *def = hkProviderDefaultEndpoint("github-models");
+		ck(def && !strcmp(def, "https://models.github.ai/inference"), "github models: its endpoint is models.github.ai");
+		static const char *const eps[] = { "https://models.github.ai/inference", "https://models.inference.ai.azure.com" };
+		for (int i = 0; i < 2; i++) {
+			E.ai_endpoint = strdup(eps[i]);
+			hkReqParts rp;
+			ck(aiBuildRequest(&d, AI_PROVIDER_OPENAI, &rp) == 0, "a github models request builds");
+			ck(rp.url && !strcmp(rp.url, "https://models.github.ai/inference/chat/completions"),
+			   i ? "github models: a login saved with the old host goes to the new one"
+			     : "github models: chat goes to /inference/chat/completions");
+			free(rp.url); free(rp.headers); free(rp.body);
+			char url[1024], hdr[1024];
+			ck(hkModelListReq(url, sizeof url, hdr, sizeof hdr) == 0 && !strcmp(url, "https://models.github.ai/catalog/models"),
+			   i ? "github models: and lists from the new catalog" : "github models: its list is the catalog");
+			free(E.ai_endpoint);
+		}
+		char out[8][96];
+		int n = hkParseModelList("[{\"id\":\"openai/gpt-4.1\",\"name\":\"OpenAI GPT-4.1\",\"publisher\":\"OpenAI\"},"
+		                         "{\"id\":\"openai/text-embedding-3-small\"},{\"id\":\"meta/llama-4\"}]", out, 8);
+		ck(n == 2 && !strcmp(out[0], "openai/gpt-4.1") && !strcmp(out[1], "meta/llama-4"),
+		   "github models: the catalog's ids, publisher and all, embeddings left out");
+		free(E.ai_model); free(E.ai_api_key); free(E.ai_oauth_provider);
+		E.ai_endpoint = ep0; E.ai_model = m0; E.ai_api_key = k0; E.ai_oauth_provider = o0; E.ai_tools_enabled = t0;
+	}
+
+	/* 12-07: Claude through Nous: one Opus turn of 27 tool calls took 94% of a Nous Plus day.
+	   A router caches only what is marked, and hako marked nothing on the OpenAI wire, so each
+	   round paid the whole chat at full input price */
+	{
+		aiData d;
+		memset(&d, 0, sizeof(d));
+		pthread_mutex_init(&d.lock, NULL);
+		d.system_prompt = strdup("sys");
+		aiPushMessage(&d, "user", "one");
+		aiPushMessage(&d, "assistant", "two");
+		aiPushMessage(&d, "user", "three");
+		aiPushMessage(&d, "assistant", "four");
+		aiPushMessage(&d, "user", "five");
+		char *ep0 = E.ai_endpoint, *m0 = E.ai_model, *k0 = E.ai_api_key;
+		int t0 = E.ai_tools_enabled, c0 = E.ai_prompt_cache;
+		E.ai_provider_type = AI_PROVIDER_OPENAI; E.ai_tools_enabled = 0; E.ai_prompt_cache = 1;
+		E.ai_endpoint = strdup("https://inference-api.nousresearch.com"); E.ai_model = strdup("anthropic/claude-opus-5.5");
+		E.ai_api_key = strdup("sk-FAKE-test");
+		hkReqParts rp;
+		ck(aiBuildRequest(&d, AI_PROVIDER_OPENAI, &rp) == 0, "router cache: a nous claude request builds");
+		ck(rp.body && hkJsonSkip(rp.body, 0) && !*hkJsonSkip(rp.body, 0), "router cache: the marked request is valid JSON");
+		ckstr(rp.body, "{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"sys\",\"cache_control\":{\"type\":\"ephemeral\"}}]}",
+		      "router cache: the system prompt (and the tools before it) is marked");
+		ckstr(rp.body, "\"text\":\"five\",\"cache_control\"", "router cache: the newest message is marked");
+		ckstr(rp.body, "\"text\":\"three\",\"cache_control\"", "router cache: so are the two before it");
+		cknot(rp.body, "\"text\":\"two\",\"cache_control\"", "router cache: four marks at most, Anthropic's limit");
+		free(rp.url); free(rp.headers); free(rp.body);
+		free(E.ai_model); E.ai_model = strdup("openai/gpt-6-luna");
+		ck(aiBuildRequest(&d, AI_PROVIDER_OPENAI, &rp) == 0, "router cache: a nous gpt request builds");
+		cknot(rp.body, "cache_control", "router cache: a model that is not Claude gets no marks");
+		free(rp.url); free(rp.headers); free(rp.body);
+		free(E.ai_model); E.ai_model = strdup("anthropic/claude-opus-5.5"); E.ai_prompt_cache = 0;
+		ck(aiBuildRequest(&d, AI_PROVIDER_OPENAI, &rp) == 0, "router cache: a request with caching off builds");
+		cknot(rp.body, "cache_control", "router cache: caching off (a host refused it) sends none");
+		free(rp.url); free(rp.headers); free(rp.body);
+		hkUpdateUsage(&d, "{\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,"
+		                  "\"prompt_tokens_details\":{\"cached_tokens\":80,\"cache_write_tokens\":20}}}");
+		ck(d.total_cache_read == 80 && d.total_cache_write == 20, "router cache: :usage counts a router's cache reads and writes");
+		free(E.ai_endpoint); free(E.ai_model); free(E.ai_api_key);
+		E.ai_endpoint = ep0; E.ai_model = m0; E.ai_api_key = k0; E.ai_tools_enabled = t0; E.ai_prompt_cache = c0;
+	}
 
 	/* nous: a named openai-compat provider with its own default and a public catalog */
 	char *saved_ep = E.ai_endpoint;
@@ -2812,25 +3033,25 @@ static void image_tests(void) {
 	aiPushMessage(&d, "user", "what is [image #1]?");
 	char *b64 = clB64Encode((const unsigned char *)png, sizeof png - 1);
 	E.ai_provider_type = AI_PROVIDER_ANTHROPIC;
-	char *j = aiBuildMessagesJson(&d, 0);
+	char *j = aiBuildMessagesJson(&d, 0, 0);
 	ckstr(j, "{\"type\":\"text\",\"text\":\"what is [image #1]?\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"", "anthropic gets a base64 image block after the words");
 	ckstr(j, b64, "and the bytes are the image's");
 	free(j);
 	E.ai_provider_type = AI_PROVIDER_OPENAI;
-	j = aiBuildMessagesJson(&d, 0);
+	j = aiBuildMessagesJson(&d, 0, 0);
 	ckstr(j, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,", "openai-compatible gets an image_url data url");
 	free(j);
 	E.ai_oauth_provider = "chatgpt";
-	j = aiBuildMessagesJson(&d, 0);
+	j = aiBuildMessagesJson(&d, 0, 0);
 	ckstr(j, "{\"type\":\"input_text\",\"text\":\"what is [image #1]?\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,", "a ChatGPT sign-in gets input_image");
 	free(j);
 	E.ai_oauth_provider = NULL;
 	E.ai_provider_type = AI_PROVIDER_OLLAMA;
-	j = aiBuildMessagesJson(&d, 0);
+	j = aiBuildMessagesJson(&d, 0, 0);
 	ckstr(j, "\"content\":\"what is [image #1]?\",\"images\":[\"", "ollama gets an images array");
 	free(j);
 	E.ai_provider_type = AI_PROVIDER_MITHRAEUM;
-	j = aiBuildMessagesJson(&d, 0);
+	j = aiBuildMessagesJson(&d, 0, 0);
 	ckstr(j, "\"content\":\"what is [image #1]?\"}", "the local engine gets the words only");
 	cknot(j, b64, "and no image bytes");
 	free(j);
@@ -2838,7 +3059,7 @@ static void image_tests(void) {
 	/* only the newest few ride along on every request */
 	E.ai_provider_type = AI_PROVIDER_ANTHROPIC;
 	for (int i = 0; i < 9; i++) aiPushMessage(&d, "user", "again [image #1]");
-	j = aiBuildMessagesJson(&d, 0);
+	j = aiBuildMessagesJson(&d, 0, 0);
 	ck(count_of(j, "\"type\":\"image\"") == HK_IMAGE_KEEP, "only the newest HK_IMAGE_KEEP images are sent");
 	free(j);
 	free(b64);
@@ -4225,6 +4446,8 @@ int main(int argc, char **argv) {
 	env_probe_tests();
 	status_tests();
 	session_id_tests();
+	json_unicode_tests();
+	band_tests();
 	oauth_verifier_tests();
 	model_limit_tests();
 	usage_tests();
