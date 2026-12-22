@@ -12,6 +12,8 @@ if "--version" in sys.argv[1:]:                # how hakm says its frame wire (F
     w = os.environ.get("FAKE_WIRE", "1")
     print("hakm v0.0.0-fake%s (build fake)" % ("" if w == "none" else " wire " + w))
     sys.exit(0)
+if "--info" in sys.argv[1:]:                   # what the weights' template wants: nothing to say, as before v0.0.15
+    sys.exit(0)
 inp, out = sys.stdin.buffer, sys.stdout.buffer
 delay = float(os.environ.get("HAKO_FAKE_DELAY", "8"))
 stoppable = os.environ.get("HAKO_FAKE_STOP") == "1"

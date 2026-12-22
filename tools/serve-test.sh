@@ -17,15 +17,33 @@ start() {
 	HOME="$T/h" "$BIN" --serve --port $P --dir "$T/p" </dev/null >"$T/serve.out" 2>&1 &
 	pid=$!
 	i=0; until curl -s -o /dev/null "$U/api/state" || [ $i -ge 50 ]; do sleep 0.1; i=$((i+1)); done
+	: >"$T/ev"
 	curl -s -N "$U/api/events" >"$T/ev" 2>/dev/null &
 	cp=$!
-	sleep 0.3
+	evup
 }
+# the page's stream is up once it has hako's init (the file emptied first: the last
+# section's events said it was up at once): a turn sent before that lost its first
+# words, which only go to a stream already there (a gate under load, 12-21)
+evup() { i=0; until [ -s "$T/ev" ] || [ $i -ge 50 ]; do sleep 0.1; i=$((i+1)); done; }
 finish() { kill $cp $pid 2>/dev/null; wait $cp $pid 2>/dev/null; }
 slash() { curl -s -o /dev/null -X POST --data "$1" "$U/api/slash"; }
 dones() { grep -c '"type":"done"' "$T/ev"; }
 
 start
+# 12-22: a page whose stream broke asks from the last event it had (SSE's Last-Event-ID) and
+# gets only what it missed; the first event says which it gets and how much of it is the past
+from() { curl -s -N --max-time 1 -H "Last-Event-ID: $1" "$U/api/events" >"$T/ev3" 2>/dev/null; sed -n 's/^data: //p' "$T/ev3" | head -1; }
+slash ':say one'; slash ':say two'; slash ':say three'; sleep 0.6
+n=$(grep -c '^id: ' "$T/ev"); id=$(grep '^id: ' "$T/ev" | sed -n "$((n - 2))p" | cut -c5-)
+[ "$n" -ge 3 ] && [ "$(grep '^id: ' "$T/ev" | sort -u | wc -l | tr -d ' ')" = "$n" ] && ok "each event has a number of its own" || no "events without numbers ($n)"
+w=$(from "$id"); k=$(grep -c '^id: ' "$T/ev3")
+[ "$w" = '{"type":"resumed","n":2}' ] && [ "$k" = 2 ] && ok "asked from an event, only the two after it come" || no "asked from $id: $w and $k events"
+w=$(from "$(echo "$id" | sed 's/^......../00000000/')"); k=$(grep -c '^id: ' "$T/ev3")
+case $w in '{"type":"replay","n":'"$k"'}') ok "a number from another hako starts over: all $k";; *) no "another hako's number: $w, $k events";; esac
+case $(sed -n 's/^data: //p' "$T/ev" | head -1) in '{"type":"replay","n":'*) ok "and so does a page's first connection";; *) no "the first event does not say replay";; esac
+curl -s -o /dev/null -X POST "$U/api/reset"; sleep 0.4          # the ring cleared: what came between is gone
+w=$(from "$id"); case $w in '{"type":"replay"'*) ok "and one from before the ring was cleared";; *) no "resumed over a cleared ring: $w";; esac
 r=$(curl -s -X POST --data a "$U/api/approve")
 case $r in *false*) ok "an answer with nothing waiting is refused";; *) no "stale answer accepted: $r";; esac
 slash ':theme'; sleep 0.6
@@ -164,6 +182,51 @@ d=$(grep -n '"type":"delta"' "$T/ev" | tail -1 | cut -d: -f1); m=$(grep -n '"rol
 [ -n "$d" ] && [ -n "$m" ] && [ "$d" -lt "$m" ] && ok "and the finished message follows them" || no "a delta arrived after the finished message"
 # 11-19: a local model's tool call starts with "<": the page drew it as reply text until the call showed
 grep '"type":"delta"' "$T/ev" | grep -q '<\|\\u003c' && no "the start of a tool tag reached the page as reply text" || ok "no part of a tool tag reaches the page as reply text"
+# 12-21: an edit that runs unasked shows a page what it changed, as the terminal does under
+# "wrote" (studio and hake saw "wrote" alone); an asked one shows it with the question only.
+# Writes want the folder trusted, as someone at this machine would have done
+rp=$(cd "$T/p" && pwd -P); td="$T/h/.hako/projects/$(echo "$rp" | tr / -)"; mkdir -p "$td"; echo granted=1 >"$td/trust"
+post slash ':mode auto' >/dev/null; sleep 0.4
+d0=$(dones); post prompt 'SUBWRITE please' >/dev/null; evn '"type":"done"' $((d0 + 1))
+te=$(grep '"type":"tool_end"' "$T/ev" | tail -1)
+case $te in *'"display":"wrote '*'","diff":"    + from the subagent'*) ok "an auto-mode edit's tool_end carries its diff";;
+	*) no "the auto-mode edit's tool_end had no diff: $(echo "$te" | cut -c1-160)";; esac
+# 12-22: a reply over 4 KB went out cut, and a page put the cut copy in place of what it had
+# streamed whole; a command over 1 KB was asked about with its end left off
+d0=$(dones); post prompt 'BIGREPLY please' >/dev/null; evn '"type":"done"' $((d0 + 1))
+n=$(grep '"role":"ai"' "$T/ev" | tail -1 | grep -o 'Paragraph [0-9]*' | wc -l | tr -d ' ')
+[ "$n" = 120 ] && ok "a 10 KB reply's finished message is whole" || no "the finished message has $n of 120 paragraphs"
+# and what a page sends reaches the model, and the saved chat, as it was typed: it went in with
+# its JSON escapes on, a line break as \n and a quote as \", and read so once the chat was reopened
+say=$(printf 'say "hi" to C:\\new\nand \303\251\there')
+d0=$(dones); post prompt "$say" >/dev/null; evn '"type":"done"' $((d0 + 1))
+[ "$(grep -A1 '^\[user\] say ' "$T/fake.log" | head -2)" = "[user] $say" ] && ok "a prompt with quotes and a line break reaches the model as typed" || no "the model got: $(grep -A1 '^\[user\] say ' "$T/fake.log" | head -2)"
+sid=$(curl -s -H "$K" "$U/api/state" | sed 's/.*"session":"\([^"]*\)".*/\1/')
+case $(curl -s -H "$K" "$U/api/history?id=$sid") in *'"content":"say \"hi\" to C:\\new\nand '*) ok "and is kept so in the chat";; *) no "the saved chat has it escaped twice";; esac
+d0=$(dones); awk 'BEGIN { for (i = 0; i < 50000; i++) printf "w%05d ", i }' >"$T/much"     # 350 KB
+r=$(curl -s -H "$K" -X POST --data-binary "@$T/much" "$U/api/prompt"); evn '"type":"done"' $((d0 + 1))
+[ "$(dones)" -gt "$d0" ] && grep -q '"role":"system".*over 256 KB' "$T/ev" && ok "one too long to take is said to be, and the page stops waiting" || no "a 350 KB prompt went nowhere without a word ($r)"
+post slash ':mode ask' >/dev/null; sleep 0.4
+d0=$(dones); n0=$(grep -c '"type":"tool_request"' "$T/ev"); post prompt 'BIGCMD please' >/dev/null; evn '"type":"tool_request"' $((n0 + 1))
+grep '"type":"tool_request"' "$T/ev" | tail -1 | grep -q 'rm THE-END"' && ok "a 3 KB command is asked about whole, its end too" || no "the question left off the command's end"
+post approve n >/dev/null; evn '"type":"done"' $((d0 + 1))
+post slash ':mode auto' >/dev/null; sleep 0.4
+# 12-22: a reply's ![chart](chart.png) is the file itself, by its bytes, from inside the project
+printf '\211PNG\r\n\032\nrest' >"$T/p/chart.png"; printf 'KEY=FAKE\n' >"$T/p/notes.png"; printf '\211PNG\r\n\032\nout' >"$T/out/o.png"
+media() { curl -s -o "$T/m" -w '%{http_code} %{content_type}' -H "$K" "$U/api/media?path=$1"; }
+[ "$(media chart.png)" = "200 image/png" ] && cmp -s "$T/m" "$T/p/chart.png" && ok "a picture in the project comes as it is" || no "the picture did not come: $(media chart.png)"
+case "$(media notes.png) $(media ../out/o.png) $(media "$T/out/o.png") $(media nothing.png)" in *200*) no "media sent what it should not";; *) ok "not a file that only has a picture's name, nor one outside, nor none";; esac
+now=$(date +%s); touch -t 202001010000 "$T/p/chart.png"
+case "$(media "chart.png&since=$((now - 60))&until=$now")" in *200*) no "an old picture passed for one just made";; *) touch "$T/p/chart.png"; now=$(date +%s)
+	[ "$(media "chart.png&since=$((now - 60))&until=$now")" = "200 image/png" ] && ok "asked if a turn made it, only when it did" || no "a picture just made was refused";; esac
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$U/api/media?path=chart.png")" != 200 ] && ok "nor without the token" || no "media came without the token"
+post slash ':mode ask' >/dev/null; sleep 0.4
+d0=$(dones); n0=$(grep -c '"type":"tool_request"' "$T/ev"); post prompt 'QWENXML please' >/dev/null; evn '"type":"tool_request"' $((n0 + 1))
+grep '"type":"tool_request"' "$T/ev" | tail -1 | grep -q '"diff":"    + print' && ok "asked, the edit's diff rides the question" || no "the question had no diff"
+post approve y >/dev/null; evn '"type":"done"' $((d0 + 1))
+te=$(grep '"type":"tool_end"' "$T/ev" | tail -1)
+case $te in *'"display":"wrote '*'"diff"'*) no "the diff came twice, with the question and the result";;
+	*'"display":"wrote '*) ok "and not again with the result";; *) no "the asked edit did not run: $(echo "$te" | cut -c1-160)";; esac
 kill $cp $pid 2>/dev/null; wait $cp $pid 2>/dev/null
 
 # DESIGN 2026-10-29 §4: the optional state fields, and a rename that reaches the page
@@ -236,8 +299,16 @@ grep -q '"type":"history","session":"aaaa0001","rows":2' "$T/ev" && ok "a chat p
 slash ':resume aaaa0001'; sleep 0.8
 [ "$(grep -c '"type":"history","session":"aaaa0001"' "$T/ev")" -ge 2 ] && ok ":resume marks the chat for the page too" || no "no history mark on :resume"
 curl -s -N --max-time 1 "$U/api/events" >"$T/ev2" 2>/dev/null
-grep -m1 '^data:' "$T/ev2" | grep -q '"type":"history","session":"aaaa0001"' && ok "and a page connecting again replays from that mark" || no "a reconnect replays from before the resume: $(grep -m1 '^data:' "$T/ev2" | cut -c1-120)"
+grep '^data:' "$T/ev2" | sed -n 2p | grep -q '"type":"history","session":"aaaa0001"' && ok "and a page connecting again replays from that mark" || no "a reconnect replays from before the resume: $(grep -m1 '^data:' "$T/ev2" | cut -c1-120)"
 case $(curl -s "$U/api/state") in *'"historymark"'*) ok "state offers historymark";; *) no "no historymark cap";; esac
+# 12-22: a row over 256 KB (a big paste, a file written in one call) was cut where the buffer
+# ended, and the page could not read the chat at all; nor may a row half written break it
+python3 -c 'import json,sys
+w = lambda r, c: json.dumps({"role": r, "content": c}) + "\n"
+sys.stdout.write(w("user", "a \"long\" line\n" * 40000) + w("assistant", "read it") + "{\"role\":\"user\",\"content\":\"half")' >"$T/h/.hako/projects/$KP/sessions/cccc0003.jsonl"
+big=$(curl -s "$U/api/history?id=cccc0003" | python3 -c 'import json,sys
+m = json.load(sys.stdin)["messages"]; print(len(m), len(m[0]["content"]), m[1]["content"])' 2>&1 | tail -1)
+[ "$big" = "2 560000 read it" ] && ok "a chat with a very long row comes whole" || no "a chat with a very long row: $big"
 RP=$(cd "$T/p" && pwd -P); RO=$(cd "$T/other-place" && pwd -P)
 all=$(curl -s "$U/api/sessions?all=1")
 case $all in *'"folders":[{"dir":"'"$RP"'","name":"p","here":true'*) ok "every folder's chats: this folder first, by its path";; *) no "this folder not first: $(printf %s "$all" | cut -c1-200)";; esac
@@ -267,12 +338,23 @@ print("%s.%s.sig" % (b({"alg":"none"}), b({"exp":4102444800,"https://api.openai.
 printf 'ai_provider=openai\nai_oauth_provider=chatgpt\nai_api_key=%s\nai_oauth_refresh=r\nai_oauth_expires_at=4102444800\n' "$jwt" >"$T/h/.hako/state"
 HOME="$T/h" "$BIN" --serve --port $P --dir "$T/p" </dev/null >"$T/serve.out" 2>&1 &
 pid=$!; i=0; until curl -s -o /dev/null "$U/api/state" || [ $i -ge 50 ]; do sleep 0.1; i=$((i+1)); done
+: >"$T/ev"
 curl -s -N "$U/api/events" >"$T/ev" 2>/dev/null &
-cp=$!; sleep 0.3
+cp=$!; evup
 curl -s -o /dev/null -X POST --data 'GPTTOOL' "$U/api/prompt"
-i=0; until [ "$(dones)" -ge 1 ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done
+i=0; until [ "$(dones)" -ge 1 ] || [ $i -ge 200 ]; do sleep 0.1; i=$((i+1)); done
 grep '"type":"delta"' "$T/ev" | grep -q 'check what' && ok "a ChatGPT reply streams to the page" || no "no ChatGPT deltas reached the page"
 grep '"type":"delta"' "$T/ev" | grep -q '<\|\\u003c' && no "the start of a ChatGPT tool tag reached the page as reply text" || ok "no part of a ChatGPT tool tag reaches the page"
+# 12-21: the turn so far reaches the page as it goes, a call the moment it goes out
+grep '"type":"usage"' "$T/ev" | grep -q '~' && ok "the page sees a call's size the moment it goes out" || no "no usage event as the call went out"
+# its first call hako hangs up on at </tool> (no stop sequence on that API), before the
+# count it would have sent: it counts at its estimated size, marked ~ (it went uncounted)
+grep '"type":"done"' "$T/ev" | grep -q '"use":"2 calls [^"]*~' && ok "a call hung up on at its tool call counts, estimated (~)" || no "the turn's end left out the call hako hung up on: $(grep '"type":"done"' "$T/ev" | tail -1 | cut -c1-160)"
+# a turn whose calls all say their count: real numbers, no ~
+n0=$(dones); curl -s -o /dev/null -X POST --data 'hello' "$U/api/prompt"
+i=0; until [ "$(dones)" -gt "$n0" ] || [ $i -ge 200 ]; do sleep 0.1; i=$((i+1)); done
+grep '"type":"usage"' "$T/ev" | grep -v '~' | grep -q '"text":"[^"]' && ok "and the real count as the reply lands" || no "no usage event with the real count"
+grep '"type":"done"' "$T/ev" | tail -1 | grep -q '"use":"[^"~]*"' && ok "and the turn's end carries it, no ~ when every call said" || no "the done event has no usage, or a ~ with nothing estimated"
 finish; kill $gpid 2>/dev/null; wait $gpid 2>/dev/null
 
 rm -rf "$T"

@@ -292,21 +292,55 @@ check(any("\u2713 read the file" in l for l in d), "a done item shows a tick")
 check(sum(1 for l in d if "\u25cb" in l) == 2, "pending items show an open circle")
 r.close()
 
-# ---- 3j. bracketed paste: the markers are consumed, CRLF is ONE break, a tab
-# inside the paste is data. A terminal sends \r\n per line, and inserting a
-# space per byte put two spaces in for every pasted line; a pasted tab reached
-# the completion key and vanished.
+# ---- 3j. bracketed paste. The field is one line: text of several lines stands in it by
+# name and goes to the model as it was. Until 12-22 its line breaks went in as spaces (a
+# pasted function lost its indentation), and past 4 KB the rest was dropped without a word.
 r = start()
-r.send("\x1b[200~one\r\ntwo\r\nthree\x1b[201~")
+asked = lambda: open(FAKE_LOG).read() if os.path.exists(FAKE_LOG) else ""
+r.send('explain \x1b[200~def f(x):\r\n\tif x:\r\n\t\treturn "one"\r\n    # four spaces\r\n\x1b[201~ briefly')
 r.pump(0.6)
 d = " ".join(r.lines())
-check("one two three" in d, "a pasted CRLF is one space, not two")
-check("one  two" not in d, "no doubled space from CRLF")
+check("> explain [pasted #1, 4 lines] briefly" in d, "3j: text of several lines stands in the field by name", r)
 check("200~" not in d and "201~" not in d, "paste markers never reach the field")
+r.send("\r"); r.wait_for("worked for", 20); settle(r)
+check('[user] explain\ndef f(x):\n\tif x:\n\t\treturn "one"\n    # four spaces\nbriefly\n' in asked(),
+      "and reaches the model as it was, its line breaks and tabs too")
+check(any("[pasted #1, 4 lines]" in l and "\u203a" in l for l in r.lines()), "the chat shows it by name", r)
+_log = "".join(open(os.path.join(root, f)).read() for root, _, fs in os.walk(os.path.join(HOME, ".hako", "projects")) for f in fs if f.endswith(".jsonl"))
+check("return \\\"one\\\"\\n    # four spaces" in _log, "and the saved chat has the text")
+_big = "\r".join("%03d  a line of a log, with enough on it to be worth reading" % i for i in range(300))
+import threading
+_t0 = time.time()                         # written beside the reading, as a terminal does: hako drew the field for every key of it
+threading.Thread(target=r.send, args=("\x1b[200~" + _big + "\x1b[201~",), daemon=True).start()
+_in = r.wait_for("[pasted #2, 300 lines]", 10, fatal=False)
+check(_in and time.time() - _t0 < 3, "18 KB of it goes in at once (%.1fs)" % (time.time() - _t0))
+r.send("\r"); r.pump(1.0); r.wait_for("worked for", 20); settle(r)
+check("[user] " + _big.replace("\r", "\n") + "\n" in asked(), "and out whole")
+r.send("\x1b[A"); r.pump(0.4); r.send(" again\r"); r.pump(1.0); settle(r); r.pump(1.0)
+check(asked().count(_big.replace("\r", "\n") + "\nagain\n") == 1, "a line taken back with the up arrow has it still", r)
+r.send(":say \x1b[200~first of\ntwo lines\x1b[201~"); r.pump(0.4); r.send("\r"); r.pump(0.8)
+_log = "".join(open(os.path.join(root, f)).read() for root, _, fs in os.walk(os.path.join(HOME, ".hako", "projects")) for f in fs if f.endswith(".jsonl"))
+check('"first of\\ntwo lines"' in _log, "a command gets the text, not the name")
+r.send("a \x1b[200~one\ntwo\x1b[201~"); r.pump(0.4); r.send("\x7f"); r.pump(0.4)
+check(any(l.rstrip() == "> a" for l in r.lines()), "backspace takes its name away in one key", r)
 r.send("\x01\x0b")                      # home, kill to end: clear the field
-r.send("\x1b[200~tab\there\x1b[201~")
-r.pump(0.6)
-check("tab here" in " ".join(r.lines()), "a tab inside a paste stays in the text")
+r.send("\x1b[200~tab\there\r\n\x1b[201~"); r.pump(0.6)
+check("tab here" in " ".join(r.lines()), "one short line goes in as text, its tab a space, the line break after it left out", r)
+r.send("\x01\x0b")
+# a turn that ended midway left the rest to be typed: each line of it went off as a prompt
+n = asked().count("[user] "); r.send("hello\r"); r.pump(0.4)
+r.send("\x1b[200~first half\nsecond"); r.wait_for("worked for", 20); r.pump(1.5); r.send(" half\nthird\x1b[201~"); r.pump(1.0); settle(r)
+check(any("[pasted #5, 3 lines]" in l for l in r.lines()) and "[user] second" not in asked() and "[user]  half" not in asked(),
+      "a turn that ends in the middle of a paste does not send its lines", r)
+r.close()
+fresh(); _ed = os.path.join(WORK, "ed.sh"); open(_ed, "w").write("#!/bin/sh\nprintf ' and\\n\\tmore\\n' >>\"$1\"\n"); os.chmod(_ed, 0o755)
+os.environ["HAKO_EDITOR"] = _ed
+r = Run(); r.wait_for("Trust this directory", 10); r.send("y\r"); r.wait_for("▶▶", 10)
+r.send("this\x07"); r.pump(1.2)
+check(any("[text #1, 2 lines]" in l for l in r.lines()), "what an editor sends back stands in the field by name too", r)
+r.send("\r"); r.wait_for("worked for", 20); settle(r)
+check("[user] this and\n\tmore\n" in asked(), "and goes with its lines")
+del os.environ["HAKO_EDITOR"]
 r.close()
 
 # ---- 3k. TWO gated approvals in one turn. hkClaimStdin used to skip the claim
@@ -439,9 +473,11 @@ del os.environ["FAKE_QUIET_AFTER_TOOL"]
 # down, and the cursor sits on the field — so the top rule (and the blank row
 # above it) survived every single resize step. Dragging a window wider left a
 # staircase of rules up the screen, one per step. Nothing in this file tested a
-# resize at all, which is how it shipped.
+# resize at all, which is how it shipped. It waits for the reply's last line:
+# it began on its first, the reply still printing, so a load-dependent share of
+# runs tested the resize mid-reply (3l4 tests that on purpose).
 r = start()
-r.send("hello there\r"); r.wait_for("Okay, here is", 30); settle(r); r.pump(0.5)
+r.send("hello there\r"); r.wait_for("What next?", 30); settle(r); r.pump(0.5)
 def rule_rows(lines):
     # a bar rule is a row of box-drawing horizontals with no corner glyphs
     # (the banner's box has corners; the bar's rules do not)
@@ -458,6 +494,8 @@ check(len(rule_rows(allb)) == 2,
       f"after five resizes the buffer holds exactly one bar (rules seen: {len(rule_rows(allb))})")
 check(any("alpha.txt" in l for l in r.lines()),
       "the chat above the bar survived the resize erase (no over-climb)")
+if not any("alpha.txt" in l for l in r.lines()):
+    for l in r.lines(): print("       | " + l)
 r.send("still here"); r.pump(0.4)
 check(any("still here" in l for l in r.lines()), "typing after a resize lands in the field")
 r.close()
@@ -486,6 +524,109 @@ check(len(rule_rows(r.all_lines())) == 2, "and the buffer holds exactly one bar"
 r.send("still here"); r.pump(0.4)
 check(any("still here" in l for l in r.lines()), "typing after a drag lands in the field")
 r.close()
+
+# ---- 3l3. a resize that lands while the bar is drawn. The reader hears of a
+# resize when its signal cuts the wait for a key; one landing mid-draw cut no
+# wait, so the bar stood at the old width until the next key. And with output
+# unread (a slow terminal) the signal cut the field's write short and the rest
+# was dropped. Made here on purpose: hako stopped while it waits out the
+# settle, woken, and the window moved while it draws, nothing read (12-21).
+r = start()
+r.send("hello there\r"); r.wait_for("What next?", 30); settle(r); r.pump(0.5)
+stale = []
+for k, dl in enumerate((0, 0.0002, 0.0005, 0.001, 0.002, 0.003)):
+    a, b = ((90, 110), (96, 116))[k % 2]
+    r.resize(a); r.pump(0.05)
+    os.kill(r.pid, signal.SIGSTOP); time.sleep(0.25)      # the settle runs out while it is stopped
+    os.kill(r.pid, signal.SIGCONT)
+    end = time.perf_counter() + dl
+    while time.perf_counter() < end: pass                 # it wakes and draws at a
+    r.resize(b); r.pump(0.5)                              # and the window moves on meanwhile
+    lens = [len(l) for l in rule_rows(r.lines())]
+    if lens != [b - 1, b - 1]: stale.append((b, lens))
+check(not stale, f"a resize landing while the bar is drawn is not lost: the bar ends at the new width ({stale or 'six of six'})")
+r.close()
+
+# ---- 3l4. a resize while a reply prints keeps the chat. Each one is sent as
+# a frame of the reply opens: the reader's erase ran without the frame's lock,
+# so mid-frame (the bar down, about to come back) it climbed nothing and left the
+# bar's top rule in the chat, or climbed from a row the frame had moved and ate
+# reply lines: the old binary fails every run. Widening only: pyte does not
+# reflow, and a wider window wraps nothing, so pyte sees here what a terminal
+# sees. Each step waits out the settle, so the bar is back up when the next one
+# lands (bar_climb in tests.c pins the climb at a narrower width) (12-21).
+r = start()
+r.send("LONGLIST please\r"); r.wait_for("item 01", 30)
+inside = 0
+for w in range(102, 118, 2):
+    r.pump(0.2)
+    end = time.time() + 1.0
+    while time.time() < end:
+        if not select.select([r.fd], [], [], 0.01)[0]: continue
+        data = os.read(r.fd, 65536)
+        tail = r.raw[-16:] + data
+        opened = tail.rfind(b"\x1b[?2026h") > tail.rfind(b"\x1b[?2026l")
+        if opened: fcntl.ioctl(r.fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, w, 0, 0))   # before pyte takes its time over it
+        r.raw += data; r.stream.feed(data)
+        if opened: inside += 1; break
+    r.resize(w)
+r.wait_for("item 30", 30); settle(r); r.pump(0.8)
+L = r.all_lines()
+lost = ["item %02d" % i for i in range(1, 31) if sum("item %02d" % i in l for l in L) != 1]
+check(inside >= 6 and not lost, f"widening the window while a reply prints keeps each line of it, once ({lost or 'all there'}, {inside} of 8 inside a frame)")
+rules = [len(l) for l in rule_rows(L)]
+check(rules == [115, 115], f"and leaves one bar, at the last width ({rules})")
+if lost or rules != [115, 115]:
+    for l in L[-40:]: print("       | " + l)
+r.close()
+
+# ---- 3l5. ctrl+o while a reply prints. The transcript is the terminal's other
+# screen, and the reply kept printing on it: those lines were gone when it closed
+# (a second of it lost 11 to 14 of 30). pyte has one screen, so each is given its
+# own bytes here, as a terminal with two does (12-21).
+def screens(raw, cols, rows):
+    main, alt, on = [], [], False
+    for i, part in enumerate(re.split(rb"\x1b\[\?1049([hl])", raw)):
+        if i % 2: on = part == b"h"
+        else: (alt if on else main).append(part)
+    s = pyte.HistoryScreen(cols, rows, history=5000, ratio=1); pyte.ByteStream(s).feed(b"".join(main))
+    past = ["".join(l[x].data for x in range(cols)).rstrip() for l in s.history.top]
+    return [l for l in past + [d.rstrip() for d in s.display] if l.strip()], b"".join(alt)
+r = start()
+r.send("LONGLIST please\r"); r.wait_for("item 03", 30); r.pump(0.05)
+r.send("\x0f"); r.pump(1.0); r.resize(110); r.pump(0.3)
+shown = r.raw.count(b"\x1b[?1049h") == 1 and b"\x1b[?1049l" not in r.raw
+r.send("q"); r.pump(0.3)
+end = time.time() + 20
+while time.time() < end and b"worked for" not in r.raw: r.pump(0.1)
+settle(r); r.pump(0.8)
+L, alt = screens(bytes(r.raw), 110, ROWS)
+lost = ["item %02d" % i for i in range(1, 31) if sum("item %02d" % i in l for l in L) != 1]
+check(not lost, f"the transcript open while a reply prints: the reply waits, each line of it there after ({lost or 'all there'})")
+check(b"transcript" in alt and b"item 1" not in alt and alt.count(b"\x1b[?2026h") <= 6 and len(rule_rows(L)) == 2, "nothing of it drawn on the transcript, one bar after (%d frames there)" % alt.count(b"\x1b[?2026h"))
+check(shown, "and resizing the window draws it again, it used to close")
+r.close()
+
+# ---- 3l6. a paragraph taller than the window. Its first rows have scrolled off when it
+# ends, and drawing it again, styled, showed them twice (330 words at 80x24 had 76
+# twice). It stays as it was written, every word once; the line after is styled. 1700
+# words also run past the 8 KB a line is held in (12-22).
+for n in (330, 1700):
+    r = start(); r.resize(80, 24); r.pump(0.6)
+    r.send("WORDS%d please\r" % n)
+    end = time.time() + 40
+    while time.time() < end and b"worked for" not in r.raw: r.pump(0.1)
+    settle(r); r.pump(0.5)
+    L = r.all_lines()
+    one, two = "".join(l if len(l) >= 79 else l + " " for l in L), " ".join(L)      # a row filled to the edge goes on in the next
+    odd = [k for k in ("w%04d" % i for i in range(n)) if max(one.count(k), two.count(k)) != 1]
+    check(not odd and any(l.startswith("\u2502 and a last line") for l in L) and len(rule_rows(r.lines())) == 2,
+          f"a paragraph of {n} words in an 80x24 window: each once, the next line styled, one bar ({len(odd)} odd: {odd[:4]})")
+    if n == 1700:        # and in the transcript, drawn from the chat as kept: 4 KB of a line was all it had
+        at = len(r.raw); r.send("\x0f"); r.pump(0.8); r.send("G"); r.pump(0.5)
+        check(b"w1699" in r.raw[at:], "the transcript has the end of a 10 KB line")
+        r.send("q"); r.pump(0.3)
+    r.close()
 
 # ---- 3m. the field counts CELLS, not bytes. The cursor column was
 # (prompt + byte offset), so after é (2 bytes, 1 cell) and an emoji (4 bytes,
@@ -631,9 +772,11 @@ check(bool(live), "a Claude answer streams in live, not all at once at the end")
 i = next((k for k, l in enumerate(L) if "Here is a longer" in l), None)
 check(i is not None and L[i + 1].startswith("\u2502"), "its wrapped continuation stays on the rail", r)
 check(any("\u00b7 one" in l for l in L), "markdown is rendered (list bullets)", r)
+check(any("worked for" in l and "\u219110 \u219320" in l for l in L), "the turn's line says what it used: one call, 10 in, 20 out", r)
 r.send("CLAUDETOOL\r"); r.wait_for("everything here", 20); settle(r)
 L = r.all_lines()
 check(any("Let me check what is in the project" in l for l in L), "prose before a text-dialect tool call is shown", r)
+check(any("worked for" in l and "2 calls" in l and "\u219120 \u219340" in l for l in L), "a tool turn counts its two calls", r)
 check(not any("<tool" in l for l in L), "and the tool markup itself is not", r)
 r.send("CLAUDEGOESON\r"); r.wait_for("everything here", 20); settle(r)
 L = r.all_lines()
@@ -656,6 +799,19 @@ one_more_done(seen)
 L = r.all_lines()
 check(any("the provider said the context was full" in l for l in L), "a provider's \"prompt is too long\" folds the chat", r)
 check(sum("Done." in l for l in L) > seen and not any("prompt is too long" in l for l in L), "and the turn answers, no error on screen", r)
+seen = sum("everything here" in l for l in r.all_lines())
+r.send("CLAUDESLOW\r")
+first = second = False
+end = time.time() + 25
+while time.time() < end and sum("everything here" in l for l in r.all_lines()) <= seen:
+    r.pump(0.05)
+    for l in r.screen.display:
+        if "\u2026" in l and "\u2191~" in l and "worked for" not in l:
+            if "2 calls" in l: second = True
+            else: first = True
+settle(r)
+check(first, "the spinner shows what a call sends the moment it goes out, before any reply", r)
+check(second, "and from the second call on, the turn so far with the call on its way", r)
 r.close()
 # a sign-in its server has ended: said once, with the reason, the dead token not tried again
 os.environ["HAKO_ANTHROPIC_TOKEN_URL"] = "http://127.0.0.1:%d/v1/oauth/token" % APORT
@@ -771,6 +927,9 @@ check(any(i.get("role") == "assistant" and i.get("content") == "Checking the fol
       "with the words that came before the call")
 r.send("GPTLIMIT\r"); r.wait_for("usage limit", 20); settle(r)
 check(any("The usage limit has been reached (resets in 3h 12m)" in l for l in r.all_lines()), "a usage limit says when it resets", r)
+import glob as _g
+warm = [open(f).read() for f in _g.glob(os.path.join(HOME, ".hako", "cache", "models-*.list"))]
+check(any("gpt-fake-mini" in w for w in warm), "the provider's list was fetched behind the start, before anyone asked")
 r.send(":models refresh\r"); r.wait_for("gpt-fake-mini", 10); settle(r)
 L = r.all_lines()
 check(any("gpt-fake-mini" in l for l in L), "the model list reads the codex catalog's slugs", r)
@@ -890,6 +1049,15 @@ check(len(_ds) >= 1 and "alpha.txt" in "".join(_ds), "the reply streams to the d
 _mi = next((i for i, e in enumerate(ev) if '"role":"ai"' in e), -1)
 check(_mi > 0 and any('"type":"delta"' in e for e in ev[:_mi]), "and the deltas land before the finished message")
 check(sum('"role":"ai"' in e for e in ev) == 1, "the finished reply reaches the device once")
+# 12-22: past 4 KB the end of what a phone sent was dropped without a word
+_long = 'LONGPHONE "a"\n' + " ".join("p%04d" % i for i in range(1500)) + " THE-END"
+_n = sum('"role":"ai"' in e for e in ev)
+http("/api/prompt", _long)
+for _ in range(150):
+    if sum('"role":"ai"' in e for e in ev) > _n: break
+    r.pump(0.1)
+settle(r)
+check("[user] " + _long + "\n" in open(FAKE_LOG).read(), "a 9 KB prompt from the device reaches the model whole", r)
 http("/api/prompt", "TOOL now")
 r.wait_for("llow", 10); r.pump(0.5)
 check(any('"type":"tool_request"' in e for e in ev), "the approval goes to the device too (auto is ignored)")
@@ -1111,6 +1279,91 @@ check(any("hako --update" in l for l in r.lines()), ":update says how", r)
 r.send(":name pumpkin\r"); r.pump(0.6)
 top = [l for l in r.lines() if "pumpkin" in l and "──" in l]
 check(top and "[" not in top[-1] and "]" not in top[-1], "the chat name rides the rule with no brackets", r)
+r.close()
+
+print("§qwen35 an engine whose weights write Qwen3.5's XML (hakm --info) gets that model's own chat")
+fresh()
+os.environ["FAKE_INFO"] = "arch=qwen35 tools=qwen-xml"
+r = Run(); r.wait_for("Trust this directory", 10); r.send("y\r"); r.wait_for("▶▶", 10); r.pump(0.4)
+r.send("QWENXML please\r"); r.wait_for("Done. The directory", 20); settle(r)
+del os.environ["FAKE_INFO"]
+fl = open(FAKE_LOG).read()
+qp = os.path.join(PROJ, "q.py")
+check(os.path.exists(qp) and open(qp).read() == 'print("q")', "its XML call ran, the value raw", r)
+check("[system] # Tools\n\nYou have access to the following functions:\n\n<tools>\n{" in fl,
+      "the system turn opens with Qwen3.5's own tool block", r)
+check("</tools>\n\nIf you choose to call a function ONLY reply" in fl, "and its own instruction, word for word", r)
+check("[assistant] <think>\n\n</think>\n\nI will write it.\n\n<tool_call>\n<function=write_file>\n"
+      "<parameter=path>\nq.py\n</parameter>\n<parameter=content>\nprint(\"q\")\n</parameter>\n</function>\n</tool_call>\n" in fl,
+      "its call goes back as its template writes it, after the empty think block", r)
+check("[user] <tool_response>\n" in fl and "<observation" not in fl, "the result goes back as <tool_response>", r)
+r.close()
+
+print("§mcp an MCP server's tool in the terminal: asked about with what it is given, and a stop that stops the call alone")
+fresh(auto=False)
+MLOG = os.path.join(WORK, "mcp.log")
+json.dump({"mcpServers": {"demo": {"command": sys.executable, "args": [os.path.join(HERE, "fakemcp.py")], "env": {"FAKE_MCP_LOG": MLOG}}}},
+          open(os.path.join(HOME, ".hako", "mcp.json"), "w"))
+r = Run(); r.wait_for("Trust this directory", 10); r.send("y\r"); r.wait_for("▶▶", 10)
+r.send('MCP mcp__demo__echo {"text": "hi there"}\r'); r.wait_for("allow once", 15); r.pump(0.3)
+check(any("● mcp__demo__echo" in l and '"hi there"' in l for l in r.lines()) and any("always run this tool" in l for l in r.lines()),
+      "the question names the tool and shows what it is given (it said nothing but \".\", and offered always reading)", r)
+r.send("\r"); r.wait_for("worked for", 20); settle(r)
+check(any("hi there" in l and "text" not in l for l in r.lines()), "and its answer is in the chat", r)
+r.send('MCP mcp__demo__slow {"seconds": 15}\r'); r.wait_for("allow once", 15); r.send("\r"); r.pump(1.2)
+r.send(":mcp reload\r"); r.pump(0.8)
+check(any("once it ends" in l for l in r.lines()), ":mcp reload waits for the turn that is using the servers", r)
+_t0 = time.time(); r.send("\x03"); _in = r.wait_for("interrupted", 20, fatal=False)
+check(_in and time.time() - _t0 < 3, "^C ends the call at once (%.1fs of the 15)" % (time.time() - _t0), r)
+settle(r); r.pump(0.5)
+r.send('MCP mcp__demo__echo {"text": "still up"}\r'); r.wait_for("allow once", 15, fatal=False); r.send("\r"); r.pump(2.5); settle(r)
+check(any("still up" in l and "text" not in l for l in r.lines()), "and not the server, which answers the next one (^C reached it too, and it was gone until :mcp reload)", r)
+r.close()
+
+print("§plain what a reply, a file or a command says is text, never a command to the terminal")
+r = start()
+_n = len(r.raw)
+r.send("ESCAPES please\r"); r.wait_for("worked for", 20); settle(r)
+_bad = [b"\x1b]52", b"\x1b]0;gotcha", b"\x1b[2J", b"\x1b[8m", b"\xc2\x9b"]
+check(not [b for b in _bad if b in r.raw[_n:]], "a reply cannot set the clipboard, clear the screen or name the window (%s)" % [b for b in _bad if b in r.raw[_n:]], r)
+check(any("before" in l and "mid" in l and "after" in l and "end" in l for l in r.lines()) and any("hid" in l and "a line" in l for l in r.lines()), "and its words are all there", r)
+_n = len(r.raw); r.send("\x0f"); r.pump(0.8); r.send("q"); r.pump(0.6)
+check(not [b for b in _bad if b in r.raw[_n:].replace(b"\x1b[H\x1b[2J", b"")], "nor from the transcript")
+open(os.path.join(PROJ, "trap.txt"), "wb").write(b"one \x1b]52;c;aGFja2Vk\x07two\n\x1b[2Jthree \x1b[8mfour\n")
+_n = len(r.raw)
+r.send('CALLS [["read_file", {"path": "trap.txt"}], ["run_shell", {"cmd": "cat trap.txt; printf \'\\\\033[31mred\\\\033[0m \\\\033]0;gotcha\\\\007five\\\\n\'"}]]\r')
+r.pump(2.0); r.wait_for("worked for", 20); settle(r); r.pump(0.5)
+_bad.remove(b"\x1b[8m")                  # a command's colors and marks are its own
+check(not [b for b in _bad if b in r.raw[_n:]], "nor can a file, or a command's output (%s)" % [b for b in _bad if b in r.raw[_n:]], r)
+check(b"\x1b[31mred" in r.raw[_n:] and any("red" in l and "five" in l for l in r.lines()), "a command's own colors stay", r)
+check("\x1b]52;c;aGFja2Vk" in open(FAKE_LOG).read(), "and the model gets the file as it is")
+check(any("run_shell(cat trap.txt; printf '\\033[31mred" in l for l in r.lines()), "the call reads as it ran, not as its JSON", r)
+r.close()
+r = start(auto=False)
+r.send('CALLS [["run_shell", {"cmd": "echo \\"one\\" \\u001b[2K\\necho two"}]]\r'); r.wait_for("allow once", 15); r.pump(0.3)
+_l = [l.strip() for l in r.lines()]
+check('\u25cf run_shell  echo "one" ^[[2K' in _l and "echo two" in _l, "a command is asked about line by line, and a hidden byte shows (^[)", r)
+r.send("\x1b"); r.pump(1.0); r.close()
+
+print("§diff in auto mode an edit shows what it changed, under its result")
+fresh(files=("q.py",))
+os.environ["FAKE_INFO"] = "arch=qwen35 tools=qwen-xml"
+r = Run(); r.wait_for("Trust this directory", 10); r.send("y\r"); r.wait_for("▶▶", 10); r.pump(0.4)
+r.send("QWENXML please\r"); r.wait_for("Done. The directory", 20); settle(r)
+del os.environ["FAKE_INFO"]
+ls = r.all_lines()
+w = [i for i, l in enumerate(ls) if "wrote " in l and "q.py" in l]
+check(w and any(l.rstrip().endswith("- x") for l in ls[w[0]:]), "the old line, taken out, under the result", r)
+check(w and any('+ print("q")' in l for l in ls[w[0]:]), "and the new one, put in", r)
+r.close()
+
+print("§meter the bar says how full the context window is, once there is a chat")
+fresh()
+r = Run(); r.wait_for("Trust this directory", 10); r.send("y\r"); r.wait_for("▶▶", 10); r.pump(0.4)
+check(not any("ctx " in l for l in r.lines()), "no meter before the first message", r)
+r.send("hello there\r"); r.wait_for("What next?", 20); settle(r)
+bar = [l for l in r.lines() if "▶▶" in l]
+check(bar and re.search(r"ctx \d+%", bar[-1]), "after a turn the bar shows ctx N%", r)
 r.close()
 
 print("§echo a local model repeating an <observation> never shows the tag")

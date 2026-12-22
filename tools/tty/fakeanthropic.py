@@ -6,6 +6,7 @@ no account. Usage: fakeanthropic.py PORT LOGFILE
 Replies are chosen from the last user message, like fakehakm.py:
   "CLAUDETOOL" -> prose, then a text-dialect tool call (what Claude emitted in
                   the dogfood session), then prose on the follow-up turn
+  "CLAUDESLOW" -> as CLAUDETOOL, each call 2.5 s late (the spinner shows the turn so far)
   "CLAUDEWRITE" -> a write_file call with a 4 KB body, then prose (the payload
                   that should not ride along in every later request)
   "CLAUDEGOESON" -> a tool call, then prose that invents its result (what Haiku
@@ -31,6 +32,7 @@ def reply_for(body):
     if isinstance(c, list):
         c = " ".join(p.get("text", "") or json.dumps(p.get("content", "")) for p in c if isinstance(p, dict))
     if "observation" in c or "tool_result" in json.dumps(last):
+        if "CLAUDESLOW" in json.dumps(msgs): time.sleep(2.5)       # the spinner has time to show the turn so far
         return "Found alpha.txt in the folder.\nThat is everything here."
     if "CLAUDEWRITE" in c:
         body = "x = 1\\n" * 680
@@ -38,7 +40,8 @@ def reply_for(body):
     if "CLAUDEGOESON" in c:
         return ('<tool name="list_dir">\n{"path": "."}\n</tool>\n\n'
                 "It looks like there's no project directory set up here.")
-    if "CLAUDETOOL" in c:
+    if "CLAUDETOOL" in c or "CLAUDESLOW" in c:
+        if "CLAUDESLOW" in c: time.sleep(2.5)                     # the first call too: the spinner shows it going out
         return 'Let me check what is in the project:\n<tool name="list_dir">\n{"path": "."}\n</tool>'
     return ("Here is a longer answer that wraps across more than one line of the terminal, "
             "so the rail has to carry on under it.\nSecond line: a path C:\\\\temp\\\\ and a "

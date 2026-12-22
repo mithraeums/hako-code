@@ -330,6 +330,7 @@ test-tty: hako
 # change that breaks the pane fails here (moved from hako-edit 12-09).
 test-pipe: hako
 	python3 tools/pipe-conformance.py "$(CURDIR)/hako"
+	python3 tools/mcp-test.py "$(CURDIR)/hako"
 
 # The browser build (hako studio) is this same file compiled for wasm. Nothing
 # else compiles it, and it broke for two months unnoticed. Needs wasi-sdk
