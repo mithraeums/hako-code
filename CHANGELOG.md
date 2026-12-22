@@ -25,6 +25,7 @@ This project follows semver (`v0.1.x` is pre-1.0; expect breaking changes betwee
 
 ### changed
 - hako's prompt is there before its MCP servers are: it waited for each in turn, ten seconds for one that says nothing. They all start at once behind it, the first turn waits for them (a stop ends the wait), and `:mcp` says which are starting and why one failed. With a local model the prompt still waits, since the model warms up on their tools
+- the Mac binary of a release is built by zig on Linux (`tools/macos-zig.sh`), as the engine's is, for the oldest macOS each chip ran: 11 on Apple silicon, 10.15 on an Intel Mac. It asked for the build machine's own
 - `hako --serve` carries hako-studio v0.2.6: read aloud by reply, find in chat, code sessions as rows
 - no small black square before "worked for": iOS draws that character as an emoji, in studio's chat and wherever a phone shows the session
 - the model list always shows at once: a day-old one is fetched again behind it, a provider never listed shows the built-in list while its own is fetched, and hako fetches the current provider's list behind its start, so even the first picker of the day has it (the picker and a provider switch used to wait on the network, up to 8 s); `:models refresh` still asks right away
