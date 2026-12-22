@@ -40,13 +40,6 @@ jobs:
             staging: hako-code-linux-arm64
             sha: hako-code-linux-arm64.sha256
 
-          - name: macos-universal
-            os: macos-latest
-            platform: macos
-            artifact: hako-code-macos-universal.tar.gz
-            staging: hako-code-macos-universal
-            sha: hako-code-macos-universal.sha256
-
           - name: windows-x86_64
             os: windows-latest
             platform: windows
@@ -79,22 +72,6 @@ jobs:
           [ -f icon/hako.png ] && cp icon/hako.png ${{ matrix.staging }}/ || true
           tar czf ${{ matrix.artifact }} ${{ matrix.staging }}
           (cd ${{ matrix.staging }} && sha256sum hako > ../${{ matrix.sha }})
-
-      - name: Test (macos)
-        if: matrix.platform == 'macos'
-        run: make test
-
-      - name: Build (macos universal2)
-        if: matrix.platform == 'macos'
-        run: |
-          make RELEASE=1 WEB=1 UNIVERSAL=1
-          ./hako --version
-          file hako
-          mkdir -p ${{ matrix.staging }}
-          cp hako README.md LICENSE ${{ matrix.staging }}/
-          [ -f icon/hako.icns ] && cp icon/hako.icns ${{ matrix.staging }}/ || true
-          tar czf ${{ matrix.artifact }} ${{ matrix.staging }}
-          (cd ${{ matrix.staging }} && shasum -a 256 hako > ../${{ matrix.sha }})
 
       - name: Set up MSYS2
         if: matrix.platform == 'windows'
@@ -188,11 +165,56 @@ jobs:
             hako-code-freebsd-x86_64.sha256
           if-no-files-found: error
 
+  # macOS on Linux, as the engine's: zig cross-builds both slices for the oldest macOS
+  # chosen (11 on Apple silicon, 10.15 on Intel) and tools/macfat.py joins them as lipo
+  # would. GitHub had no Mac for v0.4.9. The zig release is pinned by its sha256 from
+  # ziglang.org/download.
+  build-macos:
+    name: build (macos-universal)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up zig 0.17.0
+        run: |
+          curl -fsSL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz -o zig.tar.xz
+          echo "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026  zig.tar.xz" | sha256sum -c -
+          tar -xJf zig.tar.xz && rm zig.tar.xz
+          echo "$PWD/zig-x86_64-linux-0.17.0" >> "$GITHUB_PATH"
+      - name: Build hako (universal)
+        run: |
+          sh tools/macos-zig.sh hako
+          file hako
+          python3 -c "import struct; d=open('hako','rb').read(8); assert struct.unpack('>II', d) == (0xcafebabe, 2), d"
+          mkdir -p hako-code-macos-universal
+          cp hako README.md LICENSE hako-code-macos-universal/
+          [ -f icon/hako.icns ] && cp icon/hako.icns hako-code-macos-universal/ || true
+          tar czf hako-code-macos-universal.tar.gz hako-code-macos-universal
+          (cd hako-code-macos-universal && sha256sum hako > ../hako-code-macos-universal.sha256)
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: |
+            hako-code-macos-universal.tar.gz
+            hako-code-macos-universal.sha256
+          if-no-files-found: error
+
+  # the unit tests on a real Mac when GitHub has one; the release does not wait for it
+  test-macos:
+    name: test (macos, when a runner is free)
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: make test
+
   release:
     name: publish release
-    needs: [build, build-freebsd]
+    needs: [build, build-macos, build-freebsd]
     runs-on: ubuntu-latest
-    if: always() && needs.build.result == 'success'
+    if: always() && needs.build.result == 'success' && needs.build-macos.result == 'success'
     steps:
       - uses: actions/checkout@v4
 
