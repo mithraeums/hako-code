@@ -99,6 +99,7 @@ def main():
     time.sleep(0.6)
 
     # 3. a prompt that makes the fake engine call a tool
+    STEER = 'STEERED in "pipe"\nand a second line'      # as said, not as the wire escapes it
     send({"type": "prompt", "text": "TOOL please"})
     t_ask = time.time()
 
@@ -114,7 +115,7 @@ def main():
 
         # 3b. said while the approval waits: a steer goes into this turn after the tool,
         # a prompt waits for the next (the approval loop used to drop both)
-        send({"type": "steer", "text": "STEERED in pipe"})
+        send({"type": "steer", "text": STEER})
         send({"type": "prompt", "text": "AFTER the turn"})
 
         # 4. answer it the way hake does
@@ -130,13 +131,65 @@ def main():
     said = lambda t: os.path.exists(flog) and ("[user] %s\n" % t) in open(flog).read()
     pump(lambda e: e.get("type") == "done" and said("AFTER the turn"), 25)
     fl = open(flog).read() if os.path.exists(flog) else ""
-    check("(sent while you were working) STEERED in pipe" in fl, "a steer said mid-turn reaches the model in that turn")
-    check(any(e.get("type") == "message" and e.get("role") == "user" and e.get("text") == "STEERED in pipe" for e in seen),
+    check("(sent while you were working) " + STEER in fl, "a steer said mid-turn reaches the model in that turn")
+    check(any(e.get("type") == "message" and e.get("role") == "user" and e.get("text") == STEER for e in seen),
           "and the pane hears it said, where the turn read it")
     check(said("AFTER the turn"), "a prompt sent while the approval waited runs next, not lost")
     send({"type": "steer", "text": "IDLE steer"})
     pump(lambda e: e.get("type") == "done" and said("IDLE steer"), 25)
     check(said("IDLE steer"), "a steer with no turn running is a prompt")
+
+    # 12-22: a reply over 4 KB reached the pane cut: one message, all of it
+    send({"type": "prompt", "text": "BIGREPLY please"})
+    big = pump(lambda e: e.get("type") == "message" and e.get("role") == "ai" and "Paragraph 001" in e.get("text", ""), 25)
+    n = big.get("text", "").count("Paragraph ") if big else 0
+    check(n == 120, "a 10 KB reply comes whole (%d of 120 paragraphs)" % n)
+    pump(lambda e: e.get("type") == "done", 25)
+
+    # 12-22: what is said reaches the model as it was said: the text went in with its JSON escapes
+    # still on (a quote as \\", a line break as \\n), and a line over 4 KB never went in at all
+    for text, what in (('say "hi" to C:\\new\nand \u00e9, a tab\there', "a prompt with quotes, a backslash and a line break arrives as typed"),
+                       ("a long one: " + " ".join("w%04d" % i for i in range(4000)) + ' "end"', "and one of 24 KB arrives whole")):
+        send({"type": "prompt", "text": text})
+        pump(lambda e: e.get("type") == "done", 15)
+        check(said(text), what)
+
+    # 12-22: the question says what runs, whichever names the model gave its parts: an edit written
+    # with old_string and new_string came without its diff, a delegate's prompt and a memory not at all,
+    # and a command with the escapes of its JSON on
+    def asked(name, args):
+        send({"type": "prompt", "text": "CALLS " + json.dumps([[name, args]])})
+        q = pump(lambda e: e.get("type") == "tool_request", 15) or {}
+        if q: send({"type": "approve", "id": q["id"], "answer": "n"})
+        pump(lambda e: e.get("type") == "done", 15)
+        return q
+    q = asked("edit_file", {"file_path": "alpha.txt", "old_string": "a", "new_string": "b"})
+    check(q.get("subject") == "alpha.txt" and "- a" in q.get("diff", "") and "+ b" in q.get("diff", ""), "an edit by other names is asked about with its diff (%r)" % q.get("diff"))
+    q = asked("write_file", {"filepath": "new.txt", "body": "hi there"})
+    check(q.get("subject") == "new.txt" and "+ hi there" in q.get("diff", ""), "a file by other names with its path and text (%r)" % q.get("subject"))
+    cmd = 'grep -n "a b" alpha.txt\necho "done"'
+    check(asked("run_shell", {"cmd": cmd}).get("subject") == cmd, "a command as it runs, quotes and lines")
+    check(asked("delegate", {"prompt": "look around"}).get("subject") == "look around", "a subagent with its task")
+    q = asked("remember", {"text": "push to main"})
+    check(q.get("subject") == "push to main" and q.get("kind") == "write", "a memory with what is remembered, and not as a read (%r)" % q.get("kind"))
+    check(not asked("todo", {"items": "[ ] one"}), "and the plan on screen is not a question")
+
+    # 12-22: a stop was read only between tools: a command ran on to its end, and the turns
+    # after it were over as they began (the flag was never put down)
+    for text, what in (("SLEEPCMD please", "a stop ends a running command"), ("SLOW please", "and a reply that has not begun")):
+        send({"type": "prompt", "text": text})
+        if "CMD" in text:
+            ev = pump(lambda e: e.get("type") == "tool_request", 15)
+            if ev: send({"type": "approve", "id": ev["id"], "answer": "y"})
+        time.sleep(0.8)
+        t_stop = time.time()
+        send({"type": "stop"})
+        pump(lambda e: e.get("type") == "done", 25)
+        check(time.time() - t_stop < 4, "%s (%.1fs)" % (what, time.time() - t_stop))
+    send({"type": "prompt", "text": "AFTER the stop"})
+    back = pump(lambda e: e.get("type") == "message" and e.get("role") == "ai", 15)
+    check(said("AFTER the stop") and back is not None, "and the next prompt is answered")
+    pump(lambda e: e.get("type") == "done", 15)
 
     # 5. a picker over the pipe: :provider must emit a choice_request the pane can
     # render, and an answer must resolve it (this is how :model/:provider/:sessions

@@ -1307,7 +1307,7 @@ static void usage_tests(void) {
 	ck(d.history_count == 2 && strstr(d.history[1], "92% used"), "limits: 90 percent is said again");
 	hk_lim[0].pct = 85; hk_lim[0].reset = now + 7200 + 5 * 3600; hkLimitsWarn(&d);
 	ck(d.history_count == 3, "limits: a window started over warns anew");
-	hk_lim[0].pct = 100; hk_lim[0].reset = now + 7200;
+	hk_lim[0].pct = 100; hk_lim[0].reset = now + 7200 + 30;       /* 30: a second passing on the way made it 1h59m */
 	hkReportEmpty(&d, "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"This request would exceed your account's rate limit. Please try again later.\"}}", "reply");
 	ck(strstr(hk_last_error, "rate limit") && strstr(hk_last_error, "resets in 2h"), "limits: a rate limit says when it lifts");
 	hk_lim_n = was_n; hk_lim[0] = was0;
@@ -2213,6 +2213,472 @@ static void invoke_dialect_tests(void) {
 	if (chdir(cwd) != 0) { /* nothing useful to do */ }
 }
 
+/* --- Qwen3-Coder / Qwen3.5 calls are XML, a parameter per element
+   (<tool_call><function=NAME><parameter=KEY>value</parameter>...). The
+   engine's next models write them; hako read them as prose and ran nothing. --- */
+static void qwen_xml_tests(void) {
+	char tmpl[] = "/tmp/hakoqwenXXXXXX";
+	char *dir = mkdtemp(tmpl);
+	if (!dir) { printf("FAIL qwen mkdtemp\n"); fails++; return; }
+	char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof cwd)) return;
+	if (chdir(dir) != 0) return;
+	hkGrantProjectTrust();
+	int saved_auto = E.ai_auto_approve; E.ai_auto_approve = 1;
+	aiData dd; clInitAI(&dd); aiData *d = &dd;
+	char **seen = NULL; int sn = 0, sc = 0, dups = 0;
+
+	char *r = hkNormalizeToolDialect("I'll write it.\n<tool_call>\n<function=write_file>\n<parameter=path>\npong.py\n</parameter>\n"
+	                                 "<parameter=content>\nprint(\"hi\")\n</parameter>\n</function>\n</tool_call>");
+	ck(r && strstr(r, "<tool name=\"write_file\">{\"path\": \"pong.py\", \"content\": \"print(\\\"hi\\\")\"}</tool>"),
+	   "a Qwen XML call becomes a hako call, its value's own newlines dropped");
+	ck(r && !strstr(r, "tool_call>") && !strncmp(r, "I'll write it.", 14), "its <tool_call> wrap goes, the prose before it stays");
+	free(r);
+
+	/* through the parser for real: quotes, backslashes, tabs, a blank line and an indent land as written */
+	const char *code = "def f():\n\tif a == \"b\\n\":\n\n        return 'c'";
+	char msg[1024];
+	snprintf(msg, sizeof msg, "<tool_call>\n<function=write_file>\n<parameter=path>\nq.py\n</parameter>\n<parameter=content>\n%s\n"
+	                          "</parameter>\n</function>\n</tool_call>", code);
+	int n = hkReactToolExecAll(d, msg, &seen, &sn, &sc, &dups, NULL);
+	ck(n == 1, "a Qwen XML write_file runs");
+	char *got = hkReadFileAll("q.py", 1 << 16);
+	ck(got && !strcmp(got, code), "its content lands byte for byte");
+	free(got);
+
+	/* two calls in one reply, and a call with no parameters */
+	n = hkReactToolExecAll(d, "<tool_call>\n<function=write_file>\n<parameter=path>\nx.txt\n</parameter>\n<parameter=content>\none\n</parameter>\n"
+	                          "</function>\n</tool_call>\n<tool_call>\n<function=write_file>\n<parameter=path>\ny.txt\n</parameter>\n"
+	                          "<parameter=content>\ntwo\n</parameter>\n</function>\n</tool_call>", &seen, &sn, &sc, &dups, NULL);
+	ck(n == 2, "two Qwen XML calls in one reply both run");
+	r = hkNormalizeToolDialect("<tool_call>\n<function=list_dir>\n</function>\n</tool_call>");
+	ck(r && strstr(r, "<tool name=\"list_dir\">{}</tool>"), "a call with no parameters gets empty arguments");
+	free(r);
+
+	/* the model drops a </parameter>, and the reply stops before </function> (a stop sequence) */
+	n = hkReactToolExecAll(d, "<tool_call>\n<function=write_file>\n<parameter=path>\nz.txt\n<parameter=content>\nhello\n",
+	                       &seen, &sn, &sc, &dups, NULL);
+	got = hkReadFileAll("z.txt", 1 << 16);
+	ck(n == 1 && got && !strcmp(got, "hello"), "a dropped </parameter> and a missing </function> still make the call");
+	free(got);
+
+	/* prose that only mentions the format is left alone, and a JSON <tool_call> still reads as before */
+	r = hkNormalizeToolDialect("calls look like <function=a b> in that format");
+	ck(!r || !strstr(r, "<tool name="), "a <function= that is not a name stays text");
+	free(r);
+	r = hkNormalizeToolDialect("as in <function=a b>:\n<tool_call>\n{\"name\": \"read_file\"}\n</tool_call>");
+	ck(r && strstr(r, "<tool_call>\n{\"name\": \"read_file\"}"), "a JSON <tool_call> next to it keeps its wrap");
+	free(r);
+
+	for (int i = 0; i < sn; i++) free(seen[i]);
+	free(seen);
+	E.ai_auto_approve = saved_auto;
+	if (chdir(cwd) != 0) { /* nothing useful to do */ }
+}
+
+/* --- read_file ranges (C4, 12-20): a big file comes back as a window, a range as asked --- */
+static void read_range_tests(void) {
+	char tmpl[] = "/tmp/hakoreadXXXXXX";
+	char *dir = mkdtemp(tmpl);
+	if (!dir) { printf("FAIL read mkdtemp\n"); fails++; return; }
+	char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof cwd)) return;
+	if (chdir(dir) != 0) return;
+	hkGrantProjectTrust();
+	int saved_auto = E.ai_auto_approve; E.ai_auto_approve = 1;
+	FILE *f = fopen("ten.txt", "w");
+	if (f) { for (int i = 1; i <= 10; i++) fprintf(f, "line %d\n", i); fclose(f); }
+	f = fopen("big.txt", "w");                       /* 3000 lines of 60 bytes: 180 KB, past the cap */
+	if (f) { for (int i = 1; i <= 3000; i++) fprintf(f, "%-58d|\n", i); fclose(f); }
+	f = fopen("wide.txt", "w");                      /* one 150 KB line, with a two-byte character at the cut */
+	if (f) { for (int i = 0; i < 19999; i++) fputc('x', f); fputs("\xc3\xa9", f);
+	         for (int i = 0; i < 150000; i++) fputc('y', f); fclose(f); }
+
+	hkRepeatReset();
+	char *r = hkExecTool("read_file", "{\"path\":\"ten.txt\"}");
+	ck(r && !strcmp(r, "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\n"),
+	   "a small file still comes back whole, with no note");
+	free(r);
+	r = hkExecTool("read_file", "{\"path\":\"ten.txt\",\"start\":3,\"end\":5}");
+	ck(r && !strncmp(r, "line 3\nline 4\nline 5\n\n", 22), "start and end read those lines");
+	ckstr(r, "[lines 3-5 of 10", "a range says where it sits");
+	free(r);
+	r = hkExecTool("read_file", "{\"path\":\"ten.txt\",\"offset\":9,\"limit\":5}");
+	ck(r && !strncmp(r, "line 9\nline 10\n\n", 16), "offset and limit (Claude Code's names) read a range");
+	ckstr(r, "[lines 9-10 of 10", "a range past the end stops at the last line");
+	free(r);
+	r = hkExecTool("read_file", "{\"path\":\"ten.txt\",\"start\":\"7\"}");
+	ck(r && !strncmp(r, "line 7\nline 8\nline 9\nline 10\n", 29), "a quoted start, no end: from there on");
+	free(r);
+	r = hkExecTool("read_file", "{\"path\":\"ten.txt\",\"start\":40}");
+	ckstr(r, "the file has 10 lines", "a start past the end says how long the file is");
+	free(r);
+	r = hkExecTool("read_file", "{\"path\":\"ten.txt\",\"start\":1,\"end\":10}");
+	ck(r && !strstr(r, "[lines"), "a range that is the whole file has no note");
+	free(r);
+
+	r = hkExecTool("read_file", "{\"path\":\"big.txt\"}");
+	ck(r && strlen(r) < 21000, "a big file comes back as a 20 KB window, not its first 100 KB");
+	ck(r && !strncmp(r, "1 ", 2), "the window starts at the top");
+	ckstr(r, "of 3000.", "the window gives the file's length in lines");
+	ckstr(r, "Do NOT rewrite the whole file", "and says it is not the whole file");
+	free(r);
+	r = hkExecTool("read_file", "{\"path\":\"big.txt\",\"start\":2990,\"end\":2991}");
+	ck(r && !strncmp(r, "2990 ", 5) && strstr(r, "\n2991 ") && strstr(r, "[lines 2990-2991 of 3000"),
+	   "a range deep in a big file reads it, no shell needed");
+	free(r);
+	r = hkExecTool("read_file", "{\"path\":\"big.txt\",\"start\":1,\"end\":3000}");
+	ck(r && strlen(r) < 101000 && strstr(r, "of 3000"), "an asked range stays under the 100 KB cap");
+	free(r);
+	r = hkExecTool("read_file", "{\"path\":\"wide.txt\"}");
+	ck(r && strlen(r) < 21000 && strstr(r, "cut short"), "one line past the window is cut, and says so");
+	ck(r && !strstr(r, "\xc3\n") && !strncmp(r + 19999, "\n", 1), "the cut does not split a character");
+	free(r);
+
+	r = hkExecTool("edit_lines", "{\"path\":\"ten.txt\",\"start\":\"2\",\"new\":\"two\"}");
+	free(r);
+	r = hkExecTool("read_file", "{\"path\":\"ten.txt\",\"start\":1,\"end\":3}");
+	ck(r && !strncmp(r, "line 1\ntwo\nline 3\n", 18), "edit_lines still takes a quoted start");
+	free(r);
+
+	E.ai_auto_approve = saved_auto;
+	if (chdir(cwd) != 0) { /* nothing useful to do */ }
+	char cmd[PATH_MAX + 16];
+	snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+	if (system(cmd)) { /* best effort */ }
+}
+
+/* --- Qwen3.5's own chat shape for a local engine that says tools=qwen-xml (engine 12-20) --- */
+static void qwen35_frame_tests(void) {
+	ck(hkHakmToolsOf("arch=qwen35 tools=qwen-xml\n") == 1, "--info tools=qwen-xml is read");
+	ck(hkHakmToolsOf("tools=qwen-xml extra=1") == 1, "by key, with keys after it");
+	ck(hkHakmToolsOf("arch=qwen3 tools=qwen-json\n") == 0, "qwen-json keeps the Qwen3 prompt");
+	ck(hkHakmToolsOf("tools=qwen-xml2") == 0 && hkHakmToolsOf("xtools=qwen-xml") == 0, "only that key and value");
+	ck(hkHakmToolsOf("") == 0 && hkHakmToolsOf(NULL) == 0, "an engine that says nothing (v0.0.13, v0.0.14) keeps it too");
+
+	aiData dd; clInitAI(&dd); aiData *d = &dd;
+	aiPushMessage(d, "user", "hi");
+	aiPushMessage(d, "assistant", "hello");
+	aiPushMessage(d, "user", "write pong");
+	aiPushMessage(d, "assistant", "I'll write it.\n<tool name=\"write_file\">{\"path\": \"pong.py\", \"content\": \"print(1)\\n\", \"n\": 2}</tool>");
+	aiPushMessage(d, "user", "<observation tool=\"write_file\">wrote 9 bytes</observation>");
+	aiPushMessage(d, "assistant", "<tool name=\"read_file\">{\"path\": \"pong.py\"}</tool>");
+	aiPushMessage(d, "user", "<observation tool=\"read_file\">print(1)</observation>");
+	aiPushMessage(d, "user", "<observation tool=\"list_dir\">pong.py</observation>");
+	aiPushMessage(d, "assistant", "<tool name=\"glob\">not json</tool>");
+	size_t fl = 0;
+	char *f = hkMithraeumFrame(d, "SYS", 100, 1, &fl);
+	if (f) { char *z = realloc(f, fl + 1); if (z) { f = z; f[fl] = '\0'; } }   /* a frame is counted, not NUL-ended */
+	ck(f && !strncmp(f, "9 100 ", 6), "results in a row go as one message (9 with the system, from 10)");
+	ckstr(f, "assistant\n5\nhello", "a turn before the last request has no think block");
+	ckstr(f, "assistant\n203\n<think>\n\n</think>\n\nI'll write it.\n\n<tool_call>\n<function=write_file>\n"
+	         "<parameter=path>\npong.py\n</parameter>\n<parameter=content>\nprint(1)\n\n</parameter>\n"
+	         "<parameter=n>\n2\n</parameter>\n</function>\n</tool_call>",
+	      "a past call goes back as Qwen3.5 writes it: think block, words, \\n\\n, raw values, numbers as JSON");
+	ckstr(f, "user\n46\n<tool_response>\nwrote 9 bytes\n</tool_response>", "a result goes back as <tool_response>");
+	ckstr(f, "<tool_response>\nprint(1)\n</tool_response>\n<tool_response>\npong.py\n</tool_response>",
+	      "two results in a row share one message, joined by a newline");
+	ckstr(f, "<think>\n\n</think>\n\n<tool_call>\n<function=read_file>\n", "a call with no words opens right after the think block");
+	ckstr(f, "<think>\n\n</think>\n\n<tool name=\"glob\">not json</tool>", "a call that will not map stays as hako wrote it");
+	cknot(f, "<observation", "no observation tag reaches it");
+	free(f);
+	f = hkMithraeumFrame(d, "SYS", 100, 0, &fl);
+	if (f) { char *z = realloc(f, fl + 1); if (z) { f = z; f[fl] = '\0'; } }
+	ck(f && !strncmp(f, "10 100 ", 7) && strstr(f, "<observation tool=\"list_dir\">") && !strstr(f, "<think>"),
+	   "any other engine gets the history as it was");
+	free(f);
+	aiFreeMessages(d);
+}
+
+/* --- run_shell past its room keeps the start and the end (C4, 12-21) --- */
+static void shell_cut_tests(void) {
+	char tmpl[] = "/tmp/hakoshellXXXXXX";
+	char *dir = mkdtemp(tmpl);
+	if (!dir) { printf("FAIL shell mkdtemp\n"); fails++; return; }
+	char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof cwd)) return;
+	if (chdir(dir) != 0) return;
+	hkGrantProjectTrust();
+	int saved_auto = E.ai_auto_approve; E.ai_auto_approve = 1;
+	hkRepeatReset();
+	char *r = hkExecTool("run_shell", "{\"cmd\":\"seq 1 30000\"}");   /* 168,894 bytes */
+	ck(r && !strncmp(r, "1\n2\n3\n", 6), "a long output keeps its start");
+	ck(r && strstr(r, "\n29999\n30000\n") && strlen(r) - (size_t)(strstr(r, "30000\n") - r) == 6, "and its end, the last line last");
+	ckstr(r, "bytes cut from the middle", "and says the middle went");
+	ck(r && strlen(r) < 30300, "inside run_shell's 30 KB room");
+	ck(r && !strstr(r, "\n9999\n"), "the middle is gone");
+	free(r);
+	r = hkExecTool("run_shell", "{\"cmd\":\"printf 'hi\\\\n'\"}");
+	ck(r && !strcmp(r, "hi\n"), "a short output comes back as it was");
+	free(r);
+	r = hkRunShellCapture("seq 1 100", 30, 10);                    /* 292 bytes into 30: smaller than one read */
+	ck(r && !strncmp(r, "1\n2\n", 4) && strstr(r, "\n100\n"), "a room smaller than one read still keeps both ends");
+	free(r);
+	E.ai_auto_approve = saved_auto;
+	if (chdir(cwd) != 0) { /* nothing useful to do */ }
+	char cmd[PATH_MAX + 16];
+	snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+	if (system(cmd)) { /* best effort */ }
+}
+
+/* --- the cost counts Claude's cache at its own prices, on either wire (C2, 12-21) --- */
+static void cost_tests(void) {
+	char *saved_model = E.ai_model, *saved_oauth = E.ai_oauth_provider;
+	enum aiProviderType saved_type = E.ai_provider_type;
+	E.ai_oauth_provider = NULL;
+	E.ai_provider_type = AI_PROVIDER_OPENAI;
+	E.ai_model = "claude-opus-5-5";                               /* $4 in, $20 out, a million */
+	aiData d1; clInitAI(&d1);
+	hkUpdateUsage(&d1, "{\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":2000,"
+	                   "\"cache_read_input_tokens\":10000,\"output_tokens\":500}}");
+	double c = hkSessionCostUSD(&d1);
+	ck(c > 0.02799 && c < 0.02801, "Anthropic's wire: a cache write at 1.25 and a read at 0.1, on top of input");
+	aiData d2; clInitAI(&d2);
+	hkUpdateUsage(&d2, "{\"usage\":{\"prompt_tokens\":13000,\"completion_tokens\":500,"
+	                   "\"prompt_tokens_details\":{\"cached_tokens\":10000,\"cache_write_tokens\":2000}}}");
+	c = hkSessionCostUSD(&d2);
+	ck(c > 0.02799 && c < 0.02801, "a router's wire, the cached part inside prompt_tokens: the same call, the same price");
+	E.ai_model = "gpt-4o";                                        /* $2.50 in */
+	aiData d3; clInitAI(&d3);
+	hkUpdateUsage(&d3, "{\"usage\":{\"prompt_tokens\":10000,\"completion_tokens\":0,"
+	                   "\"prompt_tokens_details\":{\"cached_tokens\":8000}}}");
+	c = hkSessionCostUSD(&d3);
+	ck(c > 0.02499 && c < 0.02501, "other models keep their input at full price");
+	E.ai_model = saved_model; E.ai_oauth_provider = saved_oauth; E.ai_provider_type = saved_type;
+}
+
+/* --- the bar: counts the eye takes in, and how full the window is (E, 12-21) --- */
+static void bar_meter_tests(void) {
+	char b[24];
+	hkFmtCount(b, sizeof b, 950);      ck(!strcmp(b, "950"), "a count under a thousand stays whole");
+	hkFmtCount(b, sizeof b, 9500);     ck(!strcmp(b, "9.5k"), "thousands with one decimal");
+	hkFmtCount(b, sizeof b, 95000);    ck(!strcmp(b, "95k"), "tens of thousands without");
+	hkFmtCount(b, sizeof b, 1234567);  ck(!strcmp(b, "1.2M"), "millions with one decimal");
+	hkFmtCount(b, sizeof b, 12345678); ck(!strcmp(b, "12M"), "tens of millions without");
+	enum aiProviderType saved_type = E.ai_provider_type;
+	E.ai_provider_type = AI_PROVIDER_MITHRAEUM;                  /* an 8192 window here */
+	aiData d; clInitAI(&d);
+	char *sys = malloc(8001);
+	if (sys) { memset(sys, 'w', 8000); sys[8000] = '\0'; }
+	d.system_prompt = sys;
+	aiPushMessage(&d, "user", "hello");
+	hkShouldFold(&d);
+	ck(d.ctx_pct > 0 && d.ctx_pct == hkContextPercent(&d), "the fold check, before every request, keeps the bar's meter");
+	d.system_prompt = NULL; free(sys);
+	aiFreeMessages(&d);
+	E.ai_provider_type = saved_type;
+}
+
+/* --- the "worked for" line says what the turn used (C2, 12-21) --- */
+/* The bar's climb once the window changed width since it was drawn: every bar row ends
+   in \n, so a reflowing terminal re-wraps each on its own. "Everything wrapped once",
+   twice the bar's height, climbed up to ten rows past it and erased the chat (12-21) */
+static void bar_climb_tests(void) {
+	int keep_composing = cl_composing, keep_len = cl_line_len, keep_cur = cl_line_cur;
+	const char *keep_buf = cl_line_buf, *keep_prompt = cl_line_prompt;
+	static char line[160];
+	memset(line, 'x', 150); line[150] = '\0';
+	/* drawn 100 wide: the blank row, the top rule, the field, the bottom rule, the hint */
+#define BAR_AT(w) (cl_bar_h = 5, cl_bar_field = 2, cl_bar_cols = 100, cl_redraw_oldrpos = 0, cl_cols_pinned = (w))
+	cl_composing = 0;
+	BAR_AT(100); ck(clBarUpToTop() == 2, "bar: at the width it was drawn, its top is two rows over the field");
+	BAR_AT(120); ck(clBarUpToTop() == 2, "bar: widened, nothing wraps: still two");
+	BAR_AT(90);  ck(clBarUpToTop() == 3, "bar: narrowed to 90, the 99-cell rule takes two rows, the empty one still one");
+	BAR_AT(40);  ck(clBarUpToTop() == 4, "bar: narrowed to 40, the rule takes three");
+	cl_composing = 1; cl_line_prompt = "> "; cl_line_buf = line; cl_line_len = 150; cl_line_cur = 150;
+	BAR_AT(120); ck(clBarUpToTop() == 3, "bar: a typed line is one soft-wrapped line: 152 cells at 120 wide put the cursor a row down");
+	cl_composing = 0;
+	BAR_AT(120);
+	{
+		FILE *cap = tmpfile();
+		int out = dup(STDOUT_FILENO);
+		fflush(stdout);
+		dup2(fileno(cap), STDOUT_FILENO);
+		clBarHideRaw();
+		fflush(stdout);
+		dup2(out, STDOUT_FILENO);
+		close(out);
+		char got[64] = "";
+		rewind(cap);
+		size_t gn = fread(got, 1, sizeof got - 1, cap);
+		got[gn] = '\0';
+		fclose(cap);
+		ck(!strcmp(got, "\r\x1b[2A\x1b[J"), "bar: taken down after a widening, it climbs its two rows, not twelve into the chat");
+		ck(cl_bar_h == 0 && cl_bar_cols == 0, "bar: and is gone");
+	}
+#undef BAR_AT
+	cl_cols_pinned = 0;
+	cl_composing = keep_composing; cl_line_buf = keep_buf; cl_line_prompt = keep_prompt;
+	cl_line_len = keep_len; cl_line_cur = keep_cur;
+}
+
+static void turn_usage_tests(void) {
+	char *saved_model = E.ai_model, *saved_oauth = E.ai_oauth_provider;
+	enum aiProviderType saved_type = E.ai_provider_type;
+	E.ai_oauth_provider = NULL; E.ai_provider_type = AI_PROVIDER_OPENAI;
+	E.ai_model = "gpt-4o";                                        /* $2.50 in, $10 out, a million */
+	aiData d; clInitAI(&d);
+	char u[128];
+	hkUpdateUsage(&d, "{\"usage\":{\"prompt_tokens\":5000,\"completion_tokens\":100}}");   /* an earlier turn */
+	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_sent0 = d.sent_tokens;
+	hkTurnUsage(u, sizeof u, &d);
+	ck(!u[0], "a turn that has not called the model yet says nothing");
+	hkUpdateUsage(&d, "{\"usage\":{\"prompt_tokens\":20000,\"completion_tokens\":500}}");
+	hkUpdateUsage(&d, "{\"usage\":{\"prompt_tokens\":28000,\"completion_tokens\":700}}");
+	hkTurnUsage(u, sizeof u, &d);
+	ck(!strcmp(u, " \xC2\xB7 2 calls \xC2\xB7 \xE2\x86\x91" "48k \xE2\x86\x93" "1.2k \xC2\xB7 $0.13"), "its own calls, tokens and price, not the earlier turn's");
+	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_sent0 = d.sent_tokens;
+	hkUpdateUsage(&d, "{\"usage\":{\"prompt_tokens\":3000,\"completion_tokens\":50}}");
+	hkTurnUsage(u, sizeof u, &d);
+	ck(!strcmp(u, " \xC2\xB7 \xE2\x86\x91" "3.0k \xE2\x86\x93" "50 \xC2\xB7 $0.008"), "one call is not counted out loud; under a cent shows three places");
+	d.call_in_est = 12000;                                   /* the next call, on its way */
+	hkTurnUsage(u, sizeof u, &d);
+	ck(!strcmp(u, " \xC2\xB7 2 calls \xC2\xB7 \xE2\x86\x91~15k \xE2\x86\x93" "50 \xC2\xB7 $0.008"), "a call on its way counts at once, its size marked as a guess");
+	hkUpdateUsage(&d, "{\"usage\":{\"prompt_tokens\":11000,\"completion_tokens\":30}}");
+	hkTurnUsage(u, sizeof u, &d);
+	ck(d.call_in_est == 0 && !strcmp(u, " \xC2\xB7 2 calls \xC2\xB7 \xE2\x86\x91" "14k \xE2\x86\x93" "80 \xC2\xB7 $0.04"), "and its real count takes the guess's place when the reply lands");
+	E.ai_oauth_provider = "github-copilot";
+	hkTurnUsage(u, sizeof u, &d);
+	ck(!strcmp(u, " \xC2\xB7 2 calls \xC2\xB7 \xE2\x86\x91" "14k \xE2\x86\x93" "80"), "a plan's flat rate has no price");
+	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_sent0 = d.sent_tokens;
+	d.call_in_est = 2100;
+	hkTurnUsage(u, sizeof u, &d);
+	ck(!strcmp(u, " \xC2\xB7 \xE2\x86\x91~2.1k \xE2\x86\x93" "0"), "a turn's first call shows the moment it goes out");
+	d.call_in_est = 0;
+	E.ai_oauth_provider = NULL; E.ai_provider_type = AI_PROVIDER_ANTHROPIC; E.ai_model = "claude-sonnet-4-5";
+	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_sent0 = d.sent_tokens;
+	hkUpdateUsage(&d, "{\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":40000,\"output_tokens\":200}}");
+	hkTurnUsage(u, sizeof u, &d);
+	ck(strstr(u, "\xE2\x86\x91" "41k \xE2\x86\x93" "200") != NULL, "Claude's own wire: what went up counts the cached part");
+	E.ai_provider_type = AI_PROVIDER_OPENAI;
+	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_sent0 = d.sent_tokens;
+	hkUpdateUsage(&d, "{\"usage\":{\"prompt_tokens\":41000,\"completion_tokens\":200,\"prompt_tokens_details\":{\"cached_tokens\":40000}}}");
+	hkTurnUsage(u, sizeof u, &d);
+	ck(strstr(u, "\xE2\x86\x91" "41k \xE2\x86\x93" "200") != NULL, "a router's count, which holds it already, is not counted twice");
+	/* 12-21: a reply hako hung up on at its tool call (ChatGPT's text dialect: that API
+	   takes no stop sequence, and its count comes after the call) went uncounted */
+	E.ai_oauth_provider = "chatgpt"; E.ai_model = "gpt-5.5";
+	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_sent0 = d.sent_tokens; d.turn_est0 = d.est_calls;
+	d.call_in_est = 4000; d.call_out_est = 60;
+	hkUpdateUsage(&d, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"</tool>\"}");
+	hkTurnUsage(u, sizeof u, &d);
+	ck(!strcmp(u, " \xC2\xB7 \xE2\x86\x91~4.0k \xE2\x86\x93~60"), "a call hung up on before its count goes in at its estimated size, marked ~");
+	d.call_in_est = 3900;
+	hkUpdateUsage(&d, "{\"response\":{\"usage\":{\"input_tokens\":4100,\"output_tokens\":20}}}");
+	hkTurnUsage(u, sizeof u, &d);
+	ck(!strcmp(u, " \xC2\xB7 2 calls \xC2\xB7 \xE2\x86\x91~8.1k \xE2\x86\x93~80"), "the next call's real count adds to it, the turn still marked ~");
+	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_sent0 = d.sent_tokens; d.turn_est0 = d.est_calls;
+	d.call_in_est = 500;
+	hkUpdateUsage(&d, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}");
+	hkTurnUsage(u, sizeof u, &d);
+	ck(!u[0] && d.call_in_est == 0, "a reply that says no count and was not hung up on counts nothing, as before");
+	aiFreeMessages(&d);
+	E.ai_model = saved_model; E.ai_oauth_provider = saved_oauth; E.ai_provider_type = saved_type;
+}
+
+/* --- a read that went stale leaves the chat at the next turn (C4, 12-21) --- */
+static int stale_has(int i, const char *s) {
+	return i < G_AI.message_count && G_AI.messages[i].content && strstr(G_AI.messages[i].content, s) != NULL;
+}
+static void stale_read_tests(void) {
+	char tmpl[] = "/tmp/hakostaleXXXXXX";
+	char *dir = mkdtemp(tmpl);
+	if (!dir) { printf("FAIL stale mkdtemp\n"); fails++; return; }
+	char cwd[PATH_MAX]; if (!getcwd(cwd, sizeof cwd)) return;
+	if (chdir(dir) != 0) return;
+	hkGrantProjectTrust();
+	int saved_auto = E.ai_auto_approve; E.ai_auto_approve = 1;
+	enum aiProviderType saved_type = E.ai_provider_type;
+	E.ai_provider_type = AI_PROVIDER_OPENAI;
+	const char *names[4] = { "a.txt", "b.txt", "c.txt", "d.txt" };
+	for (int k = 0; k < 4; k++) {                    /* 2 KB each, past the size worth a stub */
+		FILE *f = fopen(names[k], "w");
+		if (f) { for (int n = 0; n < 2000; n++) fputc('a' + k, f); fputc('\n', f); fclose(f); }
+	}
+	hkRepeatReset();
+	aiFreeMessages(&G_AI);
+	aiPushMessage(&G_AI, "user", "look at the files");
+	static char obs[16000], esc[16000], body[16500];
+	char *ra = hkExecTool("read_file", "{\"path\":\"a.txt\"}");              /* lands at 1 */
+	snprintf(obs, sizeof obs, "<observation tool=\"read_file\">%s</observation>", ra ? ra : "");
+	aiPushMessage(&G_AI, "user", obs);
+	char *rb = hkExecTool("read", "{\"path\":\"b.txt\"}");                   /* 2, by an alias */
+	snprintf(obs, sizeof obs, "<observation tool=\"read\">%s</observation>", rb ? rb : "");
+	aiPushMessage(&G_AI, "user", obs);
+	char *rc = hkExecTool("read_file", "{\"path\":\"c.txt\"}");              /* 3, a native tool message */
+	hkJsonEscapeInto(rc ? rc : "", esc, (int)sizeof esc);
+	snprintf(body, sizeof body, "\"tool_call_id\":\"call_1\",\"content\":\"%s\"", esc);
+	aiPushMessageBody(&G_AI, "tool", body);
+	char *w = hkExecTool("write_file", "{\"path\":\"a.txt\",\"content\":\"new\\n\"}");   /* 4: a.txt changed */
+	aiPushMessage(&G_AI, "user", "<observation tool=\"write_file\">wrote</observation>");
+	char *rc2 = hkExecTool("read_file", "{\"path\":\"c.txt\"}");             /* 5: c.txt read again */
+	aiPushMessageBody(&G_AI, "tool", body);
+	hkSlimOldReads(&G_AI);
+	ck(stale_has(1, "<observation tool=\"read_file\">(an older read of a.txt, taken out") && !stale_has(1, "aaaa"),
+	   "a read of a file written since gives way to a line saying so");
+	ck(stale_has(2, "bbbb"), "a read nothing touched since stays");
+	ck(stale_has(3, "\"tool_call_id\":\"call_1\",\"content\":\"(an older read of c.txt") && !stale_has(3, "cccc"),
+	   "a native tool result read again later goes too, inside its JSON");
+	ck(stale_has(5, "cccc"), "and the newer copy stays");
+	char *w3 = hkExecTool("write_file", "{\"path\":\"b.txt\",\"content\":\"new\\n\"}");
+	E.ai_provider_type = AI_PROVIDER_MITHRAEUM;
+	hkSlimOldReads(&G_AI);
+	ck(stale_has(2, "bbbb"), "a local engine keeps its chat as it was (it would read it all again)");
+	E.ai_provider_type = AI_PROVIDER_OPENAI;
+	char *rd = hkExecTool("read_file", "{\"path\":\"d.txt\"}");              /* 6 */
+	snprintf(obs, sizeof obs, "<observation tool=\"read_file\">%s</observation>", rd ? rd : "");
+	aiPushMessage(&G_AI, "user", obs);
+	aiDropMessagesFrom(&G_AI, 6);                                             /* a rewind: places move */
+	aiPushMessage(&G_AI, "user", obs);
+	char *w2 = hkExecTool("write_file", "{\"path\":\"d.txt\",\"content\":\"new\\n\"}");
+	hkSlimOldReads(&G_AI);
+	ck(stale_has(6, "dddd"), "once the history was cut or rewritten, an older read is left where it is");
+	free(ra); free(rb); free(rc); free(w); free(rc2); free(rd); free(w2); free(w3);
+	aiFreeMessages(&G_AI);
+	E.ai_provider_type = saved_type; E.ai_auto_approve = saved_auto;
+	if (chdir(cwd) != 0) { /* nothing useful to do */ }
+	char cmd[PATH_MAX + 16];
+	snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+	if (system(cmd)) { /* best effort */ }
+}
+
+/* --- a day-old model list comes back at once, and is fetched again behind it (D, 12-21) --- */
+static void models_stale_tests(void) {
+#ifndef _WIN32
+	int srv = socket(AF_INET, SOCK_STREAM, 0);       /* a provider that takes the call and never answers */
+	struct sockaddr_in a; memset(&a, 0, sizeof a);
+	a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;
+	socklen_t al = sizeof a;
+	if (srv < 0 || bind(srv, (struct sockaddr *)&a, sizeof a) != 0 || listen(srv, 4) != 0
+	    || getsockname(srv, (struct sockaddr *)&a, &al) != 0) { printf("FAIL models listener\n"); fails++; if (srv >= 0) close(srv); return; }
+	char ep[64];
+	snprintf(ep, sizeof ep, "http://127.0.0.1:%d/v1", ntohs(a.sin_port));
+	char *saved_ep = E.ai_endpoint, *saved_key = E.ai_api_key, *saved_oauth = E.ai_oauth_provider;
+	enum aiProviderType saved_type = E.ai_provider_type;
+	E.ai_provider_type = AI_PROVIDER_OPENAI; E.ai_endpoint = ep; E.ai_api_key = "FAKE-EXAMPLE"; E.ai_oauth_provider = NULL;
+	char path[1024];
+	hkModelsCachePath(path, sizeof path);
+	char dir[1100];
+	snprintf(dir, sizeof dir, "%s/.hako/cache", getenv("HOME") ? getenv("HOME") : ".");
+	hk_fs_mkdirp(dir);
+	FILE *f = fopen(path, "w");
+	if (f) { fputs("gpt-4o\ngpt-4.1\n", f); fclose(f); }
+	struct timeval tv[2];
+	gettimeofday(&tv[0], NULL); tv[0].tv_sec -= 2 * 86400; tv[1] = tv[0];
+	utimes(path, tv);                                  /* two days old */
+	static char out[HK_MODELS_MAX][96];
+	long age = -1, t0 = hk_time_ms();
+	int n = hkModelsLive(out, HK_MODELS_MAX, 0, &age);
+	long dt = hk_time_ms() - t0;
+	ck(n == 2 && !strcmp(out[0], "gpt-4o") && dt < 2000, "a day-old model list comes back at once, not after the network");
+	ck(age > 86400, "saying how old it is");
+	unlink(path);                                      /* a provider never listed here */
+	t0 = hk_time_ms();
+	n = hkModelsLive(out, HK_MODELS_MAX, 0, &age);
+	dt = hk_time_ms() - t0;
+	ck(n == 0 && dt < 2000, "a provider never listed does not wait either: the built-in list stands in");
+	close(srv);                                        /* the refresh behind it ends here */
+	E.ai_endpoint = saved_ep; E.ai_api_key = saved_key; E.ai_oauth_provider = saved_oauth; E.ai_provider_type = saved_type;
+#endif
+}
+
 /* --- ~/.hakorc: every key the README documents must actually be read. Two of
    them (prompt_cache, context_window) were only ever read from saved state. --- */
 static void rc_tests(void) {
@@ -2498,6 +2964,350 @@ static void cmd_and_context_tests(void) {
 
 	ck(hkVersionNewer("v0.2.11", "0.2.10") && !hkVersionNewer("v0.2.10", "0.2.10") && !hkVersionNewer("0.1.9", "0.2.10")
 	   && hkVersionNewer("1.0.0", "0.9.99"), "release tags compare by number");
+}
+
+#ifndef _WIN32
+/* A wake (a resize, the end of a turn, a tool that wants the keyboard) landing after
+   clReadKey looked for one and before it waits: looked for, then waited in read(), it
+   was lost until the next key (12-21). A thread signals while the start of the wait walks
+   past it; if the wait does not end, a byte on stdin ends it and it counts as lost. */
+static pthread_t rk_main;
+static volatile int rk_go, rk_back, rk_in, rk_stop;
+static void *rk_waker(void *arg) {
+	(void)arg;
+	for (int i = 1; ; i++) {
+		for (int n = 0; rk_go < i; n++) { if (rk_stop) return NULL; if (n > 5000) sched_yield(); }
+		pthread_kill(rk_main, SIGUSR1);
+		long t0 = hk_time_ms();
+		for (int n = 0; rk_back < i; n++) {
+			if (n > 5000) sched_yield();
+			if (t0 && hk_time_ms() - t0 > 200) { t0 = 0; if (write(rk_in, "x", 1) < 0) {} }
+		}
+	}
+}
+static void read_key_tests(void) {
+	int p[2], was = dup(STDIN_FILENO), lost = 0, n = 0;
+	if (was < 0 || pipe(p) != 0) { ck(0, "read key: pipe"); return; }
+	dup2(p[0], STDIN_FILENO);
+	rk_in = p[1]; rk_main = pthread_self(); rk_go = rk_back = rk_stop = 0;
+	clWinchInstall();
+	hk_need_stdin = 0; cl_winch = 0;
+	pthread_t th;
+	if (pthread_create(&th, NULL, rk_waker, NULL) == 0) {
+		long end = hk_time_ms() + 1500;     /* a one-core machine hands over slowly: by time, not by count */
+		while (n < 60000 && lost < 3 && hk_time_ms() < end) {
+			char c = 0;
+			cl_turn_done = 0;
+			rk_go = ++n;
+			for (volatile int d = (n % 1000) * 8; d > 0; d--) {}
+			if (clReadKey(&c) == 1) lost++;
+			while (!cl_turn_done) {}        /* its signal is in before the next one */
+			rk_back = n;
+		}
+		rk_stop = 1;
+		pthread_join(th, NULL);
+	}
+	char msg[96];
+	snprintf(msg, sizeof msg, "read key: a wake just before the wait ends it (%d of %d lost)", lost, n);
+	ck(n > 0 && lost == 0, msg);
+	cl_turn_done = 0;
+	if (write(p[1], "k", 1) < 0) {}
+	char c = 0;
+	ck(clReadKey(&c) == 1 && c == 'k', "read key: and a key is a key");
+	dup2(was, STDIN_FILENO);
+	close(was); close(p[0]); close(p[1]);
+}
+#else
+static void read_key_tests(void) {}
+#endif
+
+/* What GET /api/media sends is told by its bytes: a page named .png is not a picture */
+static void media_type_tests(void) {
+	static const struct { const char *b; size_t n; const char *want; } m[] = {
+		{ "\x89PNG\r\n\x1a\n....", 12, "image/png" }, { "\xff\xd8\xff\xe0....", 8, "image/jpeg" }, { "GIF89a....", 10, "image/gif" },
+		{ "RIFF....WEBPVP8 ", 16, "image/webp" }, { "RIFF....WAVEfmt ", 16, "audio/wav" }, { "ID3\x04....", 8, "audio/mpeg" }, { "\xff\xfb\x90\x64....", 8, "audio/mpeg" },
+		{ "....ftypM4A ....", 16, "audio/mp4" }, { "....ftypisom....", 16, "video/mp4" }, { "....ftypqt  ....", 16, "video/quicktime" }, { "....ftypavif....", 16, "image/avif" },
+		{ "OggS........", 12, "audio/ogg" }, { "fLaC....", 8, "audio/flac" }, { "\x1a\x45\xdf\xa3....", 8, "video/webm" },
+		{ "<svg xmlns=\"x\"></svg>", 21, "image/svg+xml" }, { "\xef\xbb\xbf<?xml version=\"1.0\"?>\n<!-- c -->\n<svg></svg>", 48, "image/svg+xml" },
+		{ "<html><body><svg></svg></body></html>", 37, NULL }, { "#!/bin/sh\necho hi\n", 18, NULL }, { "KEY=FAKE", 8, NULL }, { "", 0, NULL }, { "<svgx>", 6, NULL }, { "\xff\xff", 2, NULL },
+	};
+	int bad = 0;
+	for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) {
+		char *b = malloc(m[i].n ? m[i].n : 1);          /* exact, so ASan sees a read past the end */
+		memcpy(b, m[i].b, m[i].n);
+		const char *got = hsMediaType((unsigned char *)b, m[i].n);
+		if (!!got != !!m[i].want || (got && strcmp(got, m[i].want))) { bad++; printf("  media %zu: %s, not %s\n", i, got ? got : "-", m[i].want ? m[i].want : "-"); }
+		free(b);
+	}
+	ck(!bad, "media: pictures, sounds and videos by their bytes, nothing else");
+}
+
+/* edit_file: whole lines, then whole lines at another indent, then the snippet as it stands */
+static void edit_text_tests(void) {
+	static const char F[] = "int a = 1;\n\tif (a) {\n\t\tfoo(a);  \n\t}\nfoobar(a);\n";
+	static const char W[] = "one\r\ntwo\r\nthree\r\n";
+	static const struct { const char *in, *olds, *news, *out, *what; } T[] = {
+		{ F, "\t\tfoo(a);", "\t\tfoo(b);", "int a = 1;\n\tif (a) {\n\t\tfoo(b);\n\t}\nfoobar(a);\n", "a whole line, the spaces after it aside" },
+		{ F, "foo(a);", "foo(b);", "int a = 1;\n\tif (a) {\n\t\tfoo(b);\n\t}\nfoobar(a);\n", "a line at another indent, before a part of one" },
+		{ F, "a = 1", "a = 10", "int a = 10;\n\tif (a) {\n\t\tfoo(a);  \n\t}\nfoobar(a);\n", "part of a line, the rest of it left as it is" },
+		{ F, "{\n\t\tfoo", "{\n\t\tbaz", "int a = 1;\n\tif (a) {\n\t\tbaz(a);  \n\t}\nfoobar(a);\n", "the end of one line and the start of the next" },
+		{ F, "bar", "", "int a = 1;\n\tif (a) {\n\t\tfoo(a);  \n\t}\nfoo(a);\n", "a word taken out" },
+		{ F, "(a)", "(b)", NULL, "a part found three times is not guessed at" },
+		{ F, "nothing", "x", NULL, "nor one that is not there" },
+		{ F, "", "x", NULL, "nor nothing" },
+		{ W, "two", "2\n2b", "one\r\n2\r\n2b\r\nthree\r\n", "lines with CR and LF stay so, new ones too" },
+		{ W, "wo\r\nthr", "WO\nTHR", "one\r\ntWO\r\nTHRee\r\n", "in part of a line as well" },
+		{ W, "three", "3\r\n", "one\r\ntwo\r\n3\r\n", "and none twice" },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof *T; i++) {
+		char *why = NULL, *o = hkEditText(T[i].in, T[i].olds, T[i].news, &why);
+		ck(T[i].out ? o && !strcmp(o, T[i].out) && !why : !o && why && !strncmp(why, "error:", 6), T[i].what);
+		free(o); free(why);
+	}
+	char *why = NULL;
+	free(hkEditText(F, "(a)", "(b)", &why));
+	ck(why && strstr(why, "matches 3 places"), "and it is told how often");
+	free(why);
+}
+
+/* An edit writes back the whole of the file it read: one over 4 MB lost its end to a one line
+   edit, one with a NUL in it all that came after */
+static void edit_whole_tests(void) {
+	char tmpl[] = "/tmp/hakoeditXXXXXX", *dir = mkdtemp(tmpl), proj[PATH_MAX], f[PATH_MAX + 16], cmd[PATH_MAX + 32];
+	if (!dir) { printf("FAIL edit mkdtemp\n"); fails++; return; }
+	char *keep = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
+	int was = E.ai_auto_approve;
+	setenv("HOME", dir, 1);
+	snprintf(proj, sizeof proj, "%s/work", dir);
+	snprintf(cmd, sizeof cmd, "mkdir -p %s", proj);
+	if (system(cmd)) {}
+	if (chdir(proj)) {}
+	hkGrantProjectTrust();
+	E.ai_auto_approve = 1;
+	const size_t big = 5u << 20;
+	char *b = malloc(big + 1);
+	for (size_t i = 0; i < big; i++) b[i] = i % 64 == 63 ? '\n' : 'x';
+	memcpy(b, "FIRST", 5); memcpy(b + 63, "\n", 1); memcpy(b + big - 5, "LAST\n", 5); b[big] = '\0';
+	memcpy(b + 5, "\n", 1);
+	snprintf(f, sizeof f, "%s/big.txt", proj);
+	hk_fs_write(f, b, big, 0);
+	free(hkExecTool("read_file", "{\"path\":\"big.txt\",\"start\":1,\"end\":2}"));
+	char *r = hkExecTool("edit_file", "{\"path\":\"big.txt\",\"old\":\"FIRST\",\"new\":\"FIRST, edited\"}");
+	long n = 0;
+	char *now = hk_fs_read(f, 0, &n);
+	ck(r && !strncmp(r, "wrote", 5) && n == (long)big + 8 && now && !strcmp(now + n - 5, "LAST\n"), "edit_file: a 5 MB file keeps its end");
+	free(r); free(now);
+	r = hkExecTool("edit_lines", "{\"path\":\"big.txt\",\"start\":1,\"end\":1,\"new\":\"FIRST\"}");
+	now = hk_fs_read(f, 0, &n);
+	ck(r && !strncmp(r, "wrote", 5) && n == (long)big && now && !strcmp(now + n - 5, "LAST\n"), "edit_lines: and so it does");
+	free(r); free(now); free(b);
+	snprintf(f, sizeof f, "%s/nul.bin", proj);
+	hk_fs_write(f, "alpha\nbeta\n\0\0tail\n", 18, 0);
+	r = hkExecTool("read_file", "{\"path\":\"nul.bin\"}");
+	ck(r && !strncmp(r, "alpha\nbeta\n", 11) && strstr(r, "holds a NUL byte at 11 of its 18 bytes"), "read_file: a file with a NUL says it is not all text");
+	free(r);
+	r = hkExecTool("edit_file", "{\"path\":\"nul.bin\",\"old\":\"alpha\",\"new\":\"ALPHA\"}");
+	now = hk_fs_read(f, 0, &n);
+	ck(r && strstr(r, "not text") && n == 18 && now && !memcmp(now, "alpha", 5), "and an edit leaves it alone");
+	free(r); free(now);
+	E.ai_auto_approve = was;
+	if (keep) { setenv("HOME", keep, 1); free(keep); }
+	if (chdir("/")) {}
+	snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+	if (system(cmd)) {}
+}
+
+/* The file tools stay in the project: not by "..", an absolute path, or a link a repository
+   came with. New files may name new folders; a read-only file is not replaced */
+static void inside_tests(void) {
+	char tmpl[] = "/tmp/hakoinsideXXXXXX", *dir = mkdtemp(tmpl), root[PATH_MAX], proj[PATH_MAX], cmd[3 * PATH_MAX], keepwd[PATH_MAX];
+	if (!dir || !realpath(dir, root) || !getcwd(keepwd, sizeof keepwd)) { printf("FAIL inside mkdtemp\n"); fails++; return; }
+	char *keep = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
+	int was = E.ai_auto_approve;
+	setenv("HOME", root, 1);
+	snprintf(proj, sizeof proj, "%.4000s/work", root);
+	snprintf(cmd, sizeof cmd, "cd %.4000s && mkdir -p work/src work2 && echo 'SECRET needle' >key && echo 'needle here' >work/src/a.c && echo x >work2/b && "
+	         "ln -s ../key work/notes.txt && ln -s ../made work/dangling && ln -s src/a.c work/in.c && ln -s ../work2 work/other && echo keep >work/ro.txt && chmod 444 work/ro.txt", root);
+	if (system(cmd)) {}
+	if (chdir(proj)) {}
+	hkGrantProjectTrust();
+	E.ai_auto_approve = 1;
+	char abs_in[PATH_MAX + 16], abs_out[PATH_MAX + 16];
+	snprintf(abs_in, sizeof abs_in, "%.4000s/src/a.c", proj);
+	snprintf(abs_out, sizeof abs_out, "%.4000s/key", root);
+	const struct { const char *path, *rel; } T[] = {
+		{ ".", "" }, { "./", "" }, { "src", "/src" }, { "src/", "/src" }, { "src/..", "" }, { "./src/./a.c", "/src/a.c" }, { abs_in, "/src/a.c" },
+		{ "in.c", "/src/a.c" }, { "new.txt", "/new.txt" }, { "new/deep/er.txt", "/new/deep/er.txt" }, { "src/new/x", "/src/new/x" },
+		{ "..", NULL }, { "../", NULL }, { "src/../..", NULL }, { "../work2/b", NULL }, { "../work2", NULL }, { abs_out, NULL }, { "/", NULL }, { "/etc/passwd", NULL },
+		{ "notes.txt", NULL }, { "dangling", NULL }, { "other/b", NULL }, { "other", NULL }, { "new/../../out", NULL }, { "", NULL },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof *T; i++) {
+		char full[PATH_MAX], want[PATH_MAX + 32], what[120];
+		int rc = hkResolveInProject(T[i].path, full, sizeof full);
+		snprintf(want, sizeof want, "%.4000s%s", proj, T[i].rel ? T[i].rel : "");
+		snprintf(what, sizeof what, "inside: %.60s is %s", T[i].path[0] == '/' && T[i].path[1] ? "an absolute path" : T[i].path, T[i].rel ? "in the project" : "not");
+		ck(T[i].rel ? rc == 0 && !strcmp(full, want) : rc != 0, what);
+	}
+	char *r = hkExecTool("grep", "{\"pattern\":\"needle\"}");
+	ck(r && strstr(r, "src/a.c:1") && !strstr(r, "SECRET"), "grep does not read through a link that leads out"); free(r);
+	r = hkExecTool("grep", "{\"pattern\":\"needle\",\"path\":\"..\"}");
+	ck(r && !strncmp(r, "error:", 6), "nor in the folder above"); free(r);
+	r = hkExecTool("write_file", "{\"path\":\"a/b/c.txt\",\"content\":\"hi\\n\"}");
+	char *now = hkReadFileAll("a/b/c.txt", 100);
+	ck(r && !strncmp(r, "wrote", 5) && now && !strcmp(now, "hi\n"), "a new file brings its folders"); free(r); free(now);
+	r = hkExecTool("edit_file", "{\"path\":\"ro.txt\",\"old\":\"keep\",\"new\":\"gone\"}");
+	now = hkReadFileAll("ro.txt", 100);
+	ck(geteuid() == 0 || (r && strstr(r, "ro.txt is read-only") && now && !strcmp(now, "keep\n")), "a read-only file is kept, and said to be"); free(r); free(now);
+	E.ai_auto_approve = was;
+	if (keep) { setenv("HOME", keep, 1); free(keep); }
+	if (chdir(keepwd)) {}
+	snprintf(cmd, sizeof cmd, "rm -rf %.4000s", root);
+	if (system(cmd)) {}
+}
+
+/* Words that come from outside are text: to the terminal (clPlain), and to whoever is asked to
+   allow them (hkShown) */
+static void outside_text_tests(void) {
+	static const struct { const char *in; int colors; const char *out, *what; } plain[] = {
+		{ "a \x1b[31mred\x1b[0m b", 1, "a \x1b[31mred\x1b[0m b", "a command's colors stay" },
+		{ "a\x1b[2J\x1b[1;1H\x1b[?25lb", 1, "ab", "a clear, a move, a hidden cursor go whole" },
+		{ "a\x1b]52;c;Zm9v\x07" "b\x1b]0;t\x1b\\c\x1bPq\x1b\\d", 1, "abcd", "a string to BEL or ST goes whole" },
+		{ "a\x1b]52;c;Zm9v", 1, "a", "one that never ends too" },
+		{ "a\x1b", 1, "a", "an escape at the end" },
+		{ "a\x1b[", 1, "a", "and half a sequence" },
+		{ "a\x1b[2Jb\tc\nd\r\x7f", 0, "a[2Jb\tc\nd", "a reply loses the bytes alone, tab and line break kept" },
+		{ "a\xc2\x9b" "2Jb \xc3\xa9", 1, "a\xc2\xa0" "2Jb \xc3\xa9", "the one-character forms go, a letter stays" },
+	};
+	for (size_t i = 0; i < sizeof plain / sizeof *plain; i++) {
+		char *t = strdup(plain[i].in);
+		ck(!strcmp(clPlain(t, plain[i].colors), plain[i].out), plain[i].what);
+		free(t);
+	}
+	ck(clPlain(NULL, 1) == NULL, "nothing is nothing");
+	static const struct { const char *raw, *out, *what; } shown[] = {
+		{ "grep -n \\\"a b\\\" f\\necho C:\\\\x", "grep -n \"a b\" f\necho C:\\x", "a command reads as it runs" },
+		{ "echo \\u001b[2K ok", "echo ^[[2K ok", "a hidden byte shows" },
+		{ "rm \\u202egnp.x", "rm <U+202E>gnp.x", "text that would turn around shows why" },
+		{ "a\xe2\x80\x8b" "b\xe2\x81\xa6" "c", "a<U+200B>b<U+2066>c", "and text that hides" },
+		{ "caf\xc3\xa9 \xe2\x80\x94 \xe2\x9c\x93 \xc2\x9b", "caf\xc3\xa9 \xe2\x80\x94 \xe2\x9c\x93 <U+009B>", "letters and signs are left alone" },
+	};
+	for (size_t i = 0; i < sizeof shown / sizeof *shown; i++) {
+		char *t = hkShown(shown[i].raw);
+		ck(t && !strcmp(t, shown[i].out), shown[i].what);
+		free(t);
+	}
+	char *b = NULL; size_t l = 0, c = 0;
+	const char *crlf = "x \x1b[8m = 1;\r";
+	hkDiffLine(&b, &l, &c, 0, '+', crlf, strlen(crlf));
+	ck(b && !strcmp(b, "    + x ^[[8m = 1;\n"), "a diff shows them too, and no ^M for a CRLF file");
+	free(b);
+}
+
+/* What an MCP server is sent and what is read of its answer: one line, a member of the object
+   itself, and names a model API takes (tools/mcp-test.py has the whole exchange) */
+static void mcp_wire_tests(void) {
+	static const struct { const char *in, *out, *what; } one[] = {
+		{ "{\n  \"a\": 1,\n\t\"b\": [\n 2 ]\n}", "{ \"a\": 1, \"b\": [ 2 ] }", "arguments over several lines go on one" },
+		{ "{\"t\":\"two  spaces\\n\\\"q\\\"  \\\\\"}", "{\"t\":\"two  spaces\\n\\\"q\\\"  \\\\\"}", "a string is left as it is" },
+		{ "{\"t\":\"a\nb\tc\"}", "{\"t\":\"a\\nb\\tc\"}", "a raw line break in a string is escaped" },
+		{ "", "", "nothing stays nothing" },
+	};
+	for (size_t i = 0; i < sizeof one / sizeof *one; i++) {
+		char *o = hkJsonOneLine(one[i].in);
+		ck(o && !strcmp(o, one[i].out), one[i].what);
+		free(o);
+	}
+#ifndef _WIN32
+	const char *ans = "{\"result\":{\"id\":7,\"content\":[{\"id\":8}]},\"jsonrpc\":\"2.0\",\"id\":3}";
+	char *id = hkJsonTop(ans, "id"), *none = hkJsonTop(ans, "content"), *bad = hkJsonTop("not json", "id");
+	ck(id && !strcmp(id, "3") && !none && !bad, "an answer's own id, not one inside its result");
+	free(id); free(none); free(bad);
+	mcpTool *keep = g_mcp_tools; int keep_n = g_mcp_tool_count;
+	mcpTool have[4];
+	memset(have, 0, sizeof have);
+	g_mcp_tools = have; g_mcp_tool_count = 0;
+	char longest[120];
+	memset(longest, 'x', sizeof longest - 1); longest[sizeof longest - 1] = '\0';
+	const char *in[4][2] = { { "my server", "db.query" }, { "my-server", "db/query" }, { "s", longest }, { "s", longest } };
+	for (int i = 0; i < 4; i++) { have[i].qualified = hkMcpName(in[i][0], in[i][1]); g_mcp_tool_count = i + 1; }
+	ck(!strcmp(have[0].qualified, "mcp__my_server__db_query") && !strcmp(have[1].qualified, "mcp__my-server__db_query"), "a name keeps to letters, digits, _ and -");
+	ck(strlen(have[2].qualified) == 64 && strlen(have[3].qualified) == 64 && strcmp(have[2].qualified, have[3].qualified), "64 at most, and two alike are told apart");
+	for (int i = 0; i < 4; i++) free(have[i].qualified);
+	g_mcp_tools = keep; g_mcp_tool_count = keep_n;
+#endif
+}
+
+/* A local model's MCP tools go in its one <tools> list, as Qwen's templates write every
+   function: they came as a second list after the instructions, under a header of
+   hako's own, which no template shows the model (12-21). In an untrusted folder the
+   prompt says there are no tools, and went on to list them */
+static void mcp_tools_prompt_tests(void) {
+	char tmpl[] = "/tmp/hako-mcp-XXXXXX";
+	char *home = mkdtemp(tmpl);
+	if (!home) { printf("FAIL mcp mkdtemp\n"); fails++; return; }
+	char *saved = getenv("HOME"), *keep = saved ? strdup(saved) : NULL;
+	char *saved_hakm = getenv("HAKO_HAKM"), *keep_hakm = saved_hakm ? strdup(saved_hakm) : NULL;
+	setenv("HOME", home, 1);
+	unsetenv("HAKO_HAKM");
+	char dir[PATH_MAX], cmd[3 * PATH_MAX];
+	int have_dir = hkProjectStateDir(dir, sizeof dir);
+	char *weights = hkMithraeumModelPath(E.ai_model ? E.ai_model : "hako-sho");
+	int keep_type = E.ai_provider_type, keep_tools = E.ai_tools_enabled;
+	E.ai_provider_type = AI_PROVIDER_MITHRAEUM;
+	E.ai_tools_enabled = 1;
+	mcpTool fake = { 0, "mcp__demo__ping", "ping", 0, "Ping the demo server", "{\"type\":\"object\",\"properties\":{}}" };
+	mcpTool *keep_list = g_mcp_tools; int keep_n = g_mcp_tool_count;
+	g_mcp_tools = &fake; g_mcp_tool_count = 1;
+	aiData d; memset(&d, 0, sizeof(d)); pthread_mutex_init(&d.lock, NULL);
+	/* pass 0: Qwen3's prompt (no engine here); 1: an engine whose --info says
+	   tools=qwen-xml, so Qwen3.5's own block; 2: an untrusted folder */
+	for (int pass = 0; pass < 3; pass++) {
+#ifdef _WIN32
+		if (pass == 1) continue;   /* the fake engine is a shell script */
+#endif
+		if (pass == 1 && (!weights || strncmp(weights, home, strlen(home)) != 0)) continue;
+		if (pass == 0) snprintf(cmd, sizeof cmd, "mkdir -p '%s' && : > '%s/trust'", dir, dir);
+		else if (pass == 1) {
+			char *slash = strrchr(weights, '/');
+			snprintf(cmd, sizeof cmd, "mkdir -p '%s/.hako/bin' '%.*s' && : > '%s' && "
+				"printf '#!/bin/sh\\necho arch=qwen35 tools=qwen-xml\\n' > '%s/.hako/bin/hakm' && chmod 755 '%s/.hako/bin/hakm'",
+				home, (int)(slash - weights), weights, weights, home, home);
+		} else snprintf(cmd, sizeof cmd, "rm -f '%s/trust'", dir);
+		if (!have_dir || system(cmd)) {}
+		hkPromptInvalidate();
+		free(d.system_prompt); d.system_prompt = NULL;
+		hkLoadSkills(&d);
+		const char *sp = d.system_prompt ? d.system_prompt : "";
+		const char *open = strstr(sp, "<tools>\n"), *close = strstr(sp, "\n</tools>");   /* the list, not the instruction naming it */
+		const char *line = strstr(sp, "\"name\": \"mcp__demo__ping\"");
+		int lists = 0;
+		for (const char *q = sp; (q = strstr(q, "\n</tools>")); q++) lists++;
+		if (pass < 2) {
+			ck(open && close && line && line > open && line < close, pass ? "mcp: Qwen3.5's block holds the MCP tool" : "mcp: the local model's MCP tool is in its <tools> list");
+			ck(lists == 1 && !strstr(sp, "# MCP tools"), pass ? "mcp: Qwen3.5's, one list" : "mcp: one list, no second block after the instructions");
+			ck(strstr(sp, "\"name\": \"read_file\"") && strstr(sp, "\"name\": \"read_file\"") < line, pass ? "mcp: Qwen3.5's, after hako's own tools" : "mcp: after hako's own tools");
+			if (pass == 0)
+				ck(strstr(sp, "within <tools></tools> XML tags:\n<tools>\n{") != NULL, "mcp: and the instruction naming the list is left whole");
+			else {
+				const char *h35 = "# Tools\n\nYou have access to the following functions:\n\n<tools>\n";
+				ck(!strncmp(sp, h35, strlen(h35))
+				   && strstr(sp, "\"properties\":{}}}}\n</tools>\n\nIf you choose to call a function ONLY reply"),
+				   "mcp: Qwen3.5's block, its end and its instruction as its template writes them");
+			}
+		} else
+			ck(strstr(sp, "You have NO tools") && !line && !strstr(sp, "<tool_call>"),
+			   "mcp: untrusted, none: the prompt says there are no tools, as the cloud providers get none");
+	}
+	g_mcp_tools = keep_list; g_mcp_tool_count = keep_n;
+	E.ai_provider_type = keep_type; E.ai_tools_enabled = keep_tools;
+	hkPromptInvalidate();
+	free(d.system_prompt);
+	free(weights);
+	pthread_mutex_destroy(&d.lock);
+	if (keep) { setenv("HOME", keep, 1); free(keep); } else unsetenv("HOME");
+	if (keep_hakm) { setenv("HAKO_HAKM", keep_hakm, 1); free(keep_hakm); }
+	snprintf(cmd, sizeof cmd, "rm -rf '%s'", home);
+	if (system(cmd)) {}
 }
 
 /* --- the ENVIRONMENT block: found by walking PATH (it spawned a shell per name)
@@ -4277,6 +5087,53 @@ static void engine_pipe_tests(void) {
 #endif
 }
 
+/* A page connecting gets the past without the pieces its replies came in: only those of the
+   one still being written, and the count it is told is the count it gets (12-22, a long chat
+   opened on the phone). */
+static int ring_sent(const char *last, char *word, size_t cap, char *all, size_t acap) {
+	FILE *f = tmpfile();
+	char req[160];
+	snprintf(req, sizeof req, "GET /api/events HTTP/1.1\r\nHost: x%s%s\r\n\r\n", last ? "\r\nLast-Event-ID: " : "", last ? last : "");
+	int stop = hs_listen_stop, n = 0;
+	hs_listen_stop = 1;                                /* everything there is, then the stream ends */
+	hsServeEvents(fileno(f), req);
+	hs_listen_stop = stop;
+	rewind(f);
+	size_t got = fread(all, 1, acap - 1, f);
+	all[got] = '\0';
+	fclose(f);
+	const char *d = strstr(all, "data: ");
+	snprintf(word, cap, "%.*s", d ? (int)strcspn(d + 6, "\n") : 0, d ? d + 6 : "");
+	for (const char *p = all; (p = strstr(p, "\nid: ")) != NULL; p++) n++;
+	return n;
+}
+static void ring_pieces_tests(void) {
+	static char all[65536];
+	char word[96], want[96], id[48];
+	hsRingReset();
+	hkServePush("{\"type\":\"message\",\"role\":\"user\",\"text\":\"one\"}");
+	hkServePush("{\"type\":\"usage\",\"text\":\"1 call\"}");
+	hkServePush("{\"type\":\"delta\",\"text\":\"old \"}");
+	long mid = HS.ring_next - 1;
+	hkServePush("{\"type\":\"delta\",\"text\":\"piece\"}");
+	hkServePush("{\"type\":\"message\",\"role\":\"ai\",\"text\":\"old piece\"}");
+	hkServePush("{\"type\":\"done\",\"turn\":1}");
+	hkServePush("{\"type\":\"message\",\"role\":\"user\",\"text\":\"two\"}");
+	hkServePush("{\"type\":\"usage\",\"text\":\"2 calls\"}");
+	hkServePush("{\"type\":\"delta\",\"text\":\"half a \"}");
+	hkServePush("{\"type\":\"delta\",\"text\":\"reply\"}");
+	int n = ring_sent(NULL, word, sizeof word, all, sizeof all);
+	snprintf(want, sizeof want, "{\"type\":\"replay\",\"n\":%d}", n);
+	ck(n == 7 && !strstr(all, "\"piece\"") && !strstr(all, "\"1 call\"") && strstr(all, "old piece"), "ring: a page connecting gets a finished reply whole, not the pieces it came in");
+	ck(strstr(all, "\"2 calls\"") && strstr(all, "half a ") && strstr(all, "\"reply\""), "ring: and every piece of the one still being written");
+	ck(!strcmp(word, want), "ring: the count it is told is the count it gets");
+	snprintf(id, sizeof id, "%s-%ld", HS.ring_id, mid);
+	n = ring_sent(id, word, sizeof word, all, sizeof all);
+	snprintf(want, sizeof want, "{\"type\":\"resumed\",\"n\":%d}", n);
+	ck(n == 6 && !strstr(all, "\"piece\"") && strstr(all, "old piece") && !strcmp(word, want), "ring: one that comes back mid-reply gets the reply, not the rest of its pieces");
+	hsRingReset();
+}
+
 int main(int argc, char **argv) {
 	if (argc > 2 && !strcmp(argv[2], "--serve")) return fake_hakm(argv[1]);
 	static char self_buf[PATH_MAX];                 /* before the tests move to their own folders */
@@ -4453,6 +5310,25 @@ int main(int argc, char **argv) {
 	usage_tests();
 	truncation_notice_tests();
 	invoke_dialect_tests();
+	qwen_xml_tests();
+	read_range_tests();
+	qwen35_frame_tests();
+	shell_cut_tests();
+	cost_tests();
+	bar_meter_tests();
+	turn_usage_tests();
+	bar_climb_tests();
+	edit_text_tests();
+	edit_whole_tests();
+	inside_tests();
+	outside_text_tests();
+	mcp_wire_tests();
+	mcp_tools_prompt_tests();
+	read_key_tests();
+	ring_pieces_tests();
+	media_type_tests();
+	stale_read_tests();
+	models_stale_tests();
 	sse_longline_tests();
 	catalog_tests();
 	ask_user_tests();

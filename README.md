@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako-code/releases"><img src="https://img.shields.io/badge/version-v0.4.8-ece7da?style=flat-square&labelColor=14130f" alt="v0.4.8"/></a>
+  <a href="https://github.com/mithraeums/hako-code/releases"><img src="https://img.shields.io/badge/version-v0.4.9-ece7da?style=flat-square&labelColor=14130f" alt="v0.4.9"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/C99-single%20file-ece7da?style=flat-square&labelColor=14130f" alt="C99 single file"/>
   <img src="https://img.shields.io/badge/providers-14-ece7da?style=flat-square&labelColor=14130f" alt="14 providers"/>
@@ -223,7 +223,7 @@ hako --update           # check + atomic-replace if newer
 | Tab | complete commands, names and paths; with the menu open, take the selected entry |
 | Esc | close the command menu (the line stays); stop a reply being read aloud |
 
-*Bracketed paste: multi-line pastes land as one entry.*
+*A paste of several lines, or a long one, stands in the line as `[pasted #1, 120 lines]` and is sent whole, as it was.*
 
 ### Commands (inside prompt):
 
@@ -236,7 +236,7 @@ hako --update           # check + atomic-replace if newer
 :history   :clear   :undo   :edit   :todo [clear]
 :agents   :join [hako or chat]   :as <name>   :route <name|off>   :say <text>   @name <text>
 :theme [<name>]   :mode ask|auto|plan   :auto   :tools   :toolgate   :toolmode   :trust   :mouse   :editor   :voice [on|off]
-:model [<id>]   :models [refresh]   :provider [<name>]   :pull <model>
+:model [<id>]   :models [all|refresh]   :provider [<name>]   :pull <model>
 :login [<prov>|api]   :logout [<prov>]   :accounts   :usage
 :skills [reload]   :skill install <url>   :skill uninstall <name>   :use <skill|none>
 /compact   /retry   /<skill> [text]      (every installed skill is a / command)
@@ -351,6 +351,16 @@ Some smaller / non-tool-tuned models (Mistral 7B, Phi-4, DeepSeek-R1 distills, s
 
 ReAct mode injects a tool schema in the system prompt and parses `<tool>...</tool>` blocks from the model's response. Each tool call is executed and the result is appended as `<observation tool="X">...</observation>` for the next turn. Works with any instruct-tuned model.
 
+### MCP servers
+
+`~/.hako/mcp.json`, in the shape other agents use:
+
+```json
+{ "mcpServers": { "files": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."] } } }
+```
+
+hako starts each server by its command and offers the model its tools. Every call is asked about with its arguments until you allow that tool for the session, and plan mode runs only the ones a server marks as read-only. `:mcp` lists the servers and their tools, `:mcp reload` starts them again. A server at a url is not started, and neither is any on Windows.
+
 <p align="center"><sub><b>—— VI ——</b></sub></p>
 
 ## Skills
@@ -380,7 +390,20 @@ Browse the catalog: [mithraeums/skills](https://github.com/mithraeums/skills).
 
 ## Change Log
 
-### Latest: v0.4.8
+### Latest: v0.4.9
+
+- **Whole, both ways.** In studio, on your phone and in the editor's pane, a reply over about 4,000 characters lost its end once it finished, and a long prompt lost its own. Both arrive whole now, quotes and line breaks as you typed them, and so does a long command you are asked to allow. Text pasted in the terminal keeps its lines and its length.
+- **MCP servers, asked about properly.** A server's tool says what it is given before it runs, and "always" covers that one tool. It used to count as reading a file, so one "always read" let every server's tools run unasked. The whole client is tested end to end now, and a dozen faults are gone with it.
+- **Text stays text, files stay in.** A reply, a file or a web page can no longer slip your terminal a command, such as setting the clipboard, and a link in a project no longer takes hako's file tools out of it.
+- **Edits that keep the file.** One changed line in a file over 4 MB used to cost the rest of it. Edits read all of a file, take part of a line, and keep its line endings.
+- **A terminal that keeps them.** Resizing the window or opening the transcript while hako replied could erase part of the reply. It no longer does, and a paragraph taller than the window shows once.
+- **What a turn costs.** The spinner counts calls, tokens and price from the first call, the line after a turn says the total, and the bar says how full the context is.
+- **What an edit changed.** In auto mode an edit shows its diff under the result, in studio too.
+- **Big files in parts.** `read_file` takes a range of lines, a copy of a file that has changed since leaves the chat, and long command output keeps its start and its end.
+- **Back where you were.** With studio v0.2.7, a phone that comes back to a chat is sent only what it missed, and pictures, sound and video in a reply show in the chat.
+- **Qwen3.5.** With engine v0.0.15 its weights get their own chat format, MCP tools included.
+
+### v0.4.8
 
 - **Windows that starts.** The Windows release now starts on a stock Windows. It needed a file only build machines have, and the release checks had a copy. A PowerShell line installs it, and the bar's mark reads in the old console.
 - **Updates that update.** `hako --update` works again everywhere, on Windows too. A copy from Homebrew, Nix, an Arch package or winget is left to that manager, and hako tells you its update command.
