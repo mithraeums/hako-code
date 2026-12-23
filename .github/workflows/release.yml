@@ -232,11 +232,19 @@ jobs:
             echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Notes (this version's section of CHANGELOG.md, over the compare link)
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          awk -v h="## [$TAG]" 'index($0, h) == 1 { on = 1; next } on && /^## \[/ { exit } on' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "CHANGELOG.md has no [$TAG] section"; exit 1; }
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
           name: hako-code ${{ steps.tag.outputs.tag }}
+          body_path: notes.md
           generate_release_notes: true
           files: |
             dist/**/hako-code-linux-x86_64.tar.gz
