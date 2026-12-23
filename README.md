@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <em>A coding agent in one C file. ~800 KB, no runtime, no package manager.<br/>Runs offline on a model you own, and on a phone.</em>
+  <em>A coding agent in one C file. ~900 KB, no runtime, no package manager.<br/>Runs offline on a model you own, and on a phone.</em>
 </p>
 
 <p align="center">
@@ -70,14 +70,14 @@ hako is the same idea built the other way. One C file. It compiles with
 gcc hako.c -o hako -lpthread
 ```
 
-and the result is a **~800 KB binary (the browser UI inside) that links libc and nothing else**. It talks to fourteen
+and the result is a **~900 KB binary (the browser UI inside) that links libc and nothing else**. It talks to fourteen
 cloud providers when you want them, and to a 3B model on your own disk when you do not.
 It runs on a laptop, on a FreeBSD box, on Windows, and in a 32-bit Linux emulator on an
 iPhone: the same source, the same behavior.
 
 |                        | hako                                   | agents that ship a runtime          |
 |------------------------|----------------------------------------|-------------------------------------|
-| install                | one binary, ~800 KB                    | interpreter + package tree          |
+| install                | one binary, ~900 KB                    | interpreter + package tree          |
 | runtime deps           | libc, pthread, `curl(1)`               | Python and/or Node, plus packages   |
 | build from source      | `gcc hako.c -o hako -lpthread`         | a package manager and a lockfile    |
 | works with no network  | yes, on local weights                  | usually only as a client            |
@@ -111,6 +111,7 @@ being small enough to live anywhere is the whole point.
 - **Persistent sessions + [Agent Skills](https://agentskills.io).** Per-cwd session id, 7-day resume, append-only JSONL history. Skills follow the open standard (a folder, a `SKILL.md` with `name` and `description`, loaded by progressive disclosure), so a skill written for any compatible agent works here. Read from `./.hako/skills`, `./.claude/skills`, `./.agents/skills`, `~/.hako/skills`, `~/.claude/skills` and `~/.agents/skills`, nearest first; a skill in two places loads once. Install a whole repository of them with `:skill install owner/repo`.
 - **Drop-in in a repo you already set up.** `AGENTS.md` or `CLAUDE.md` in the working directory is read as project context (after `.hako/HAKO.md`), and skills already sitting in `.claude/skills` are picked up as-is. Nothing to duplicate, nothing to migrate.
 - **Several models on one chat.** Run hako in two panes, `:join` the second to the first's chat, and each keeps its own model: `@name <text>` asks another (`@` completes the live ones), a line without `@` goes to your own unless `:route <name>` sends it elsewhere, and each model hears what the others said, as it is said. A model writes to another the same way, with a line that starts with `@name`, and three models in a row hand it back to you. Memory notes say which one saved them, a hako never writes over a file another changed since it read it, and `:say` is for the people on the chat, not the models (a linked studio page shows it as chat, and tells the hakos apart).
+- **In a browser, and on your phone.** `hako --serve` opens [hako studio](https://github.com/mithraeums/hako-studio), the same agent in a page the binary carries. `:remote on` *(invite beta)* shares the session you are in: sign in at hako.mithraeum.studio on any device and you are in the same chat as the terminal, every byte sealed on your own devices. Tools still ask, and either side can answer.
 - **Shows in Rex.** The pane says whether hako is working, waiting on you (an approval or a question) or done, from the same terminal report Claude Code sends (OSC 7501). Sent only where the terminal reads it; `HAKO_STATUS=1` or `0` forces it.
 - **Scriptable.** `hako -p "task" --output-format json` prints one JSON object and exits 0 or 1; `-p -` takes the prompt on stdin. Enough for another tool to drive hako as a subprocess.
 - **Measurable.** `hako --bench tools/bench/tools-v1.jsonl` scores tool-call reliability against any provider and prints JSON: *well-formed* (exactly one parseable call) and *correct* (right tool, right argument), including restraint tasks where calling nothing is the right answer. It runs the real parser on a real turn with execution stubbed, so the number is about hako rather than about the benchmark.
@@ -146,6 +147,7 @@ make asan                                 # ASan + UBSan build → ./hako_asan
 ```sh
 curl -fsSL https://mithraeums.github.io/hako.sh | sh       # the agent
 curl -fsSL https://mithraeums.github.io/install.sh | sh    # the whole suite: agent, editor, engine
+brew install mithraeums/tap/hako                           # with Homebrew
 nix profile install github:mithraeums/hako-code            # with Nix (or nix run)
 ```
 
@@ -242,7 +244,7 @@ hako --update           # check + atomic-replace if newer
 /compact   /retry   /<skill> [text]      (every installed skill is a / command)
 ```
 
-Bare `:provider` / `:model` / `:theme` (no argument) open an arrow-key picker; give an argument to set directly. `:help` lists every command from the same table the menu, the editor's Rei pane and the studio use. A command that would race a running turn (`/retry`, `:clear`, `:model`) runs as soon as the turn ends.
+Bare `:provider` / `:model` / `:theme` (no argument) open an arrow-key picker; give an argument to set directly. `:help` lists every command from the same table the menu, the editor's code pane and the studio use. A command that would race a running turn (`/retry`, `:clear`, `:model`) runs as soon as the turn ends.
 
 <p align="center"><sub><b>—— V ——</b></sub></p>
 
@@ -290,7 +292,7 @@ anim_style=pump              # braille dots bar pulse bounce ghost arrows blocks
 editor=vim                   # for ctrl+g; else $EDITOR
 shell_timeout=120            # run_shell deadline in seconds (max 600)
 remote_idle=0                # minutes with no device before remote turns off; 0 = never (the default for :remote on, 120 for --serve --token)
-usage_bar=1                  # the plan's fullest limit in the bar (5h 31%), and in hake's Rei header; :usage bar toggles it
+usage_bar=1                  # the plan's fullest limit in the bar (5h 31%), and in hake's code pane; :usage bar toggles it
 ai_max_tokens=4096
 ai_stream=1
 prompt_cache=1               # Anthropic prompt caching
