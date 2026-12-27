@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako-code/releases"><img src="https://img.shields.io/badge/version-v0.4.9-ece7da?style=flat-square&labelColor=14130f" alt="v0.4.9"/></a>
+  <a href="https://github.com/mithraeums/hako-code/releases"><img src="https://img.shields.io/badge/version-v0.4.10-ece7da?style=flat-square&labelColor=14130f" alt="v0.4.10"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/C99-single%20file-ece7da?style=flat-square&labelColor=14130f" alt="C99 single file"/>
   <img src="https://img.shields.io/badge/providers-14-ece7da?style=flat-square&labelColor=14130f" alt="14 providers"/>
@@ -105,21 +105,21 @@ being small enough to live anywhere is the whole point.
   provider, `:login ollama`, for non-hako models.)
 - **14 cloud providers when you want them.** Anthropic native (SSE + OAuth via Claude Pro/Max), ChatGPT sign-in (any ChatGPT plan, free included), OpenAI function-calling, GitHub Copilot, GitHub Models (free), OpenRouter (PKCE), Nous Portal (device code), and OpenAI-compat aliases for Gemini, Groq, Cerebras, DeepSeek, Mistral, Together, Fireworks, xAI/Grok, custom. Bare `:login` is a menu: sign-ins first, API keys one level down in `:login api`; `:login <name>` goes straight there.
 - **An input bar that stays out of the way.** Drawn in the normal flow of the terminal (no absolute cursor moves, no scroll region), so a resize or a phone keyboard reflows cleanly. Keep typing while the model works: enter queues a line for when the turn ends, `ctrl+t` puts it into the turn that is running, read after the step it is on. History, `^R` search, kill-word, bracketed paste, `ctrl+g` to finish the line in `$EDITOR`, `ctrl+o` for the whole transcript in a pager, `ctrl+v` to paste an image (or drop its file in) for any provider that can see one.
-- **Your terminal's colors by default, the suite's themes when you want them.** `theme=terminal` uses the profile's own 16 colors; `:theme <name>` swaps to one of the shared presets or a custom `theme.<name>.<slot>` theme from the rc, and bare `:theme` opens a picker that recolors as you move (enter keeps it, esc puts the old one back, and it fits even a phone-sized window). The pick is written to the rc, so hake and the studio see it too. Truecolor where supported, 256-color fallback otherwise.
+- **Your terminal's colors by default, the suite's themes when you want them.** `theme=terminal` uses the profile's own 16 colors; `:theme <name>` swaps to one of the shared presets or a custom `theme.<name>.<slot>` theme from the rc, and bare `:theme` opens a picker that recolors as you move (enter keeps it, esc puts the old one back, and it fits even a phone-sized window). The pick is written to the rc, so hake and the studio see it too. One made for the other kind of terminal, washi on a dark one or dracula on a light one, is brought to where it can be read. Truecolor where supported, 256-color fallback otherwise.
 - **HAKO.md project context.** Per-project `<cwd>/.hako/HAKO.md` is auto-loaded into the system prompt, the CLAUDE.md equivalent for hako-code. Binary-safe + size-capped (200KB).
 - **Trust-gated tools.** `read_file`, `list_dir`, `grep`, `glob`, `write_file`, `edit_file` (str_replace), `edit_lines` (line range), `run_shell` (120s, up to 600 per call), `web_fetch`, `read_skill`, `delegate` (a subagent with its own context: it reads only unless you are in auto mode, cannot start another, and stops after 10 minutes). Per-call `[y]/[n]/[a]` approval, and writes show a diff of what they are about to change before you answer. Untrusted dir = all tools refused; `:trust` once per project.
 - **Persistent sessions + [Agent Skills](https://agentskills.io).** Per-cwd session id, 7-day resume, append-only JSONL history. Skills follow the open standard (a folder, a `SKILL.md` with `name` and `description`, loaded by progressive disclosure), so a skill written for any compatible agent works here. Read from `./.hako/skills`, `./.claude/skills`, `./.agents/skills`, `~/.hako/skills`, `~/.claude/skills` and `~/.agents/skills`, nearest first; a skill in two places loads once. Install a whole repository of them with `:skill install owner/repo`.
 - **Drop-in in a repo you already set up.** `AGENTS.md` or `CLAUDE.md` in the working directory is read as project context (after `.hako/HAKO.md`), and skills already sitting in `.claude/skills` are picked up as-is. Nothing to duplicate, nothing to migrate.
 - **Several models on one chat.** Run hako in two panes, `:join` the second to the first's chat, and each keeps its own model: `@name <text>` asks another (`@` completes the live ones), a line without `@` goes to your own unless `:route <name>` sends it elsewhere, and each model hears what the others said, as it is said. A model writes to another the same way, with a line that starts with `@name`, and three models in a row hand it back to you. Memory notes say which one saved them, a hako never writes over a file another changed since it read it, and `:say` is for the people on the chat, not the models (a linked studio page shows it as chat, and tells the hakos apart).
-- **In a browser, and on your phone.** `hako --serve` opens [hako studio](https://github.com/mithraeums/hako-studio), the same agent in a page the binary carries. `:remote on` *(invite beta)* shares the session you are in: sign in at hako.mithraeum.studio on any device and you are in the same chat as the terminal, every byte sealed on your own devices. Tools still ask, and either side can answer.
+- **In a browser, and on your phone.** `hako --serve` opens [hako studio](https://github.com/mithraeums/hako-studio), the same agent in a page the binary carries. `:remote on` *(invite beta)* shares the session you are in: sign in at hako.mithraeum.studio on any device and you are in the same chat as the terminal, every byte sealed on your own devices. Every tool asks until one side picks auto, and either side can answer. From the phone you can begin another session beside it, in the same folder; `:remote off` ends both.
 - **Shows in Rex.** The pane says whether hako is working, waiting on you (an approval or a question) or done, from the same terminal report Claude Code sends (OSC 7501). Sent only where the terminal reads it; `HAKO_STATUS=1` or `0` forces it.
-- **Scriptable.** `hako -p "task" --output-format json` prints one JSON object and exits 0 or 1; `-p -` takes the prompt on stdin. Enough for another tool to drive hako as a subprocess.
+- **Scriptable.** `hako -p "task" --output-format json` prints one JSON object, with the answer and what the whole run used, and exits 0 or 1; `-p -` takes the prompt on stdin. Enough for another tool to drive hako as a subprocess.
 - **Measurable.** `hako --bench tools/bench/tools-v1.jsonl` scores tool-call reliability against any provider and prints JSON: *well-formed* (exactly one parseable call) and *correct* (right tool, right argument), including restraint tasks where calling nothing is the right answer. It runs the real parser on a real turn with execution stubbed, so the number is about hako rather than about the benchmark.
 - **Asks when it should.** `ask_user` puts a real choice in front of you, rendered through the same arrow-key picker as `:model` and `:theme`. Tool approvals use it too.
 - **Self-update.** `hako --update` pulls the latest GitHub release, verifies sha256, atomically replaces the binary. No reinstall, no rebuild.
 - **Streaming everywhere.** Anthropic SSE, every OpenAI-compatible provider and the local engine stream live tokens, including through tool calls. The spinner names the tool in flight (`reading main.c`); `anim_style=` picks one of eight.
 - **Context that does not run out.** Token accounting per provider, and at 70% of the window the middle of the conversation folds into a digest while the opening request and recent turns stay verbatim. `:compact` to force it, `:usage` to see it.
-- **Knows what is left.** A Claude or ChatGPT plan's 5 hour and weekly windows, Copilot's premium requests, an API key's rate ceilings, a prepaid balance: read from each reply and the provider's usage endpoint. `:usage` lists them; `:usage bar` keeps the fullest in the bar, the way studio's ring does.
+- **Knows what is left.** A Claude or ChatGPT plan's 5 hour and weekly windows, Nous Portal's day, week and month, Copilot's premium requests, an API key's rate ceilings, a prepaid balance: read from each reply and the provider's usage endpoint. `:usage` lists them; `:usage bar` keeps the fullest in the bar, the way studio's ring does.
 - **Skills as modes.** Skills load as one-line descriptions and fetch their body on demand, so installing ten costs almost nothing. `:use <skill>` promotes one to a mode: its full instructions go into every reply until `:use none`, and it survives a restart.
 
 <p align="center"><sub><b>—— III ——</b></sub></p>
@@ -155,7 +155,7 @@ nix profile install github:mithraeums/hako-code            # with Nix (or nix ru
 irm https://mithraeums.github.io/hako.ps1 | iex            # Windows, in PowerShell
 ```
 
-Detects OS and arch, downloads the latest release, verifies the sha256 sidecar, drops `hako` into `/usr/local/bin` (or `~/.local/bin`). Where there is no release binary (iSh is 32-bit x86), it builds from source instead (`apk add build-base git curl` first). On Windows it puts `hako.exe` in `%USERPROFILE%\.hako\bin`, beside the engine, and adds that folder to your PATH. No daemon. No telemetry.
+Detects OS and arch, downloads the latest release, verifies the sha256 sidecar, drops `hako` into `/usr/local/bin` (or `~/.local/bin`). Where there is no release binary (iSh is 32-bit x86), it builds from source instead (`apk add build-base git curl` first). On Windows it puts `hako.exe` in `%USERPROFILE%\.hako\bin`, beside the engine, and adds that folder to your PATH; commands run there in the `sh` that comes with Git, or in PowerShell. No daemon. No telemetry.
 
 <table align="center">
   <tr>
@@ -392,7 +392,27 @@ Browse the catalog: [mithraeums/skills](https://github.com/mithraeums/skills).
 
 ## Change Log
 
-### Latest: v0.4.9
+### Latest: v0.4.10
+
+- **Your keys stay yours.** What you type or paste while hako works goes to your message. A question that opened meanwhile used to take it as its answer, and an enter on its way allowed the call.
+- **`--yolo` for one run.** It used to stay on for the folder. Now only what you choose by hand is remembered.
+- **Claude with an API key, live.** In a trusted folder its replies came all at once at the end. They stream now, and one that breaks off keeps its words and says why.
+- **Claude's newest models, to the end.** With an API key, Opus 5.6, Sonnet 5.6 and Fable 5.2 turned down every message after a turn that wrote a file. They go on now, each step no longer pays for the whole chat again, and the price shown is right.
+- **Gone means gone.** A file that hako had read, then deleted or moved, can be written again.
+- **A stop stops everything.** It used to end only the step that was running: the reply's other steps still ran, and one could write a file. At "may this run?" ctrl-c did nothing, and enter then allowed it. A stop now ends the whole reply, in the terminal, in the editor's pane, on the page and from a phone.
+- **No lost keys.** A control key pressed just as a reply ended could go missing, and what you typed next landed in your message. The transcript, or a menu opened at that moment, stays open too.
+- **Resize with a menu open.** It froze hako at the next reply. It no longer does, and an approval is drawn again at the new width.
+- **Auto and your phone.** `:help remote` and `hako --serve --token` say what happens: every tool asks until one side picks `:mode auto`, and that ends when remote does.
+- **Windows runs commands.** None ever ran there. They run in the `sh` that comes with Git, or in PowerShell where there is no Git, and a stop ends one with all it started. Escape closes a menu at once, `ctrl+g` opens an editor, and `:pull` fetches a model.
+- **Another session, from your phone.** In a folder you share with `:remote on`, a phone can begin a second one, with a chat of its own.
+- **Lists that list.** `:sessions` shows the folder's chats again. In the browser's own chats your skills and past chats are there, and `:skill install` works. `:skill uninstall` takes out what it put in.
+- **A busy server is asked again.** Once, a second later, with every provider. An error in the middle of a reply is said, and the words before it are kept.
+- **MCP tools with a Claude sign-in.** The model was not told of them there.
+- **Themes for both kinds of terminal.** Washi can be read on a dark one, and dracula on a light one.
+- **Plan usage that is right.** Nous Portal's shows its day, week and month, and every provider's is renewed, dated and yours.
+- **Updates that arrive.** `hako --update` works where `/tmp` is a disk of its own. If 0.4.9 stops there with "atomic replace failed", run the install line once.
+
+### v0.4.9
 
 - **Whole, both ways.** In studio, on your phone and in the editor's pane, a reply over about 4,000 characters lost its end once it finished, and a long prompt lost its own. Both arrive whole now, quotes and line breaks as you typed them, and so does a long command you are asked to allow. Text pasted in the terminal keeps its lines and its length.
 - **MCP servers, asked about properly.** A server's tool says what it is given before it runs, and "always" covers that one tool. It used to count as reading a file, so one "always read" let every server's tools run unasked. The whole client is tested end to end now, and a dozen faults are gone with it.

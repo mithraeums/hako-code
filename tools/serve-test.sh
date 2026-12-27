@@ -30,6 +30,41 @@ finish() { kill $cp $pid 2>/dev/null; wait $cp $pid 2>/dev/null; }
 slash() { curl -s -o /dev/null -X POST --data "$1" "$U/api/slash"; }
 dones() { grep -c '"type":"done"' "$T/ev"; }
 
+# Asked for its version or its help, or given a flag it does not have, hako leaves nothing behind.
+# Each of these saved the settings of the folder it was asked in as those every new folder starts
+# with, so a look at the version could change your model (12-26)
+mkdir -p "$T/h0/.hako"; printf 'ai_provider=mithraeum\nai_model=mine\n' >"$T/h0/.hako/state"; cp "$T/h0/.hako/state" "$T/st0"
+for a in --version --help --no-such-flag; do HOME="$T/h0" "$BIN" $a </dev/null >/dev/null 2>&1; done
+n=$(find "$T/h0" | wc -l | tr -d ' ')
+cmp -s "$T/st0" "$T/h0/.hako/state" && [ "$n" = 3 ] && ok "--version, --help and a wrong flag leave nothing behind" || no "--version or --help wrote to ~/.hako ($n entries there, 3 before)"
+
+# 12-26: --update worked in /tmp, in a folder named after the clock. On a Linux whose /tmp is a disk
+# of its own the last step always failed, and somebody else could have had that folder first. A
+# curl of ours plays GitHub: a release, its checksum (as told), and a note of where each was put
+mkdir -p "$T/up/bin" "$T/up/as"
+cat >"$T/up/as/curl" <<'CURL'
+#!/bin/sh
+case $* in *api.github.com*) echo '{ "tag_name": "v9.9.9" }'; exit;; esac
+for a; do [ "$was" = -o ] && to=$a; was=$a; done
+ls -ld "$(dirname "$to")" >>"$UP/log"
+case $to in
+*.sha256) echo "$SUM  hako" >"$to";;
+*) n=$(basename "$to" .tar.gz); mkdir -p "$UP/$n"; printf '#!/bin/sh\necho the new one\n' >"$UP/$n/hako"; tar czf "$to" -C "$UP" "$n";;
+esac
+CURL
+chmod +x "$T/up/as/curl"; cp "$BIN" "$T/up/bin/hako"
+up() { : >"$T/up/log"; HOME="$T/h0" PATH="$T/up/as:$PATH" UP="$T/up" SUM=$1 "$T/up/bin/hako" --update >"$T/up/out" 2>&1; echo $?; }
+beside() { ls -A "$T/up/bin" | grep -vc '^hako$'; }
+if [ "$(id -u)" != 0 ]; then                             # root may write anywhere
+	chmod 555 "$T/up/bin"; r=$(up x); chmod 755 "$T/up/bin"
+	[ "$r" = 1 ] && grep -q 'cannot write in' "$T/up/out" && [ ! -s "$T/up/log" ] && ok "--update says it may not write there before it fetches anything" || no "--update in a folder it may not write: $r, $(tail -1 "$T/up/out")"
+fi
+r=$(up 0000000000000000000000000000000000000000000000000000000000000000)
+[ "$r" = 1 ] && cmp -s "$BIN" "$T/up/bin/hako" && [ "$(beside)" = 0 ] && ok "one that is not what its checksum says changes nothing" || no "a wrong checksum: $r, $(beside) left beside it, $(tail -1 "$T/up/out")"
+r=$(up 89d0952c040824e6835f06dc1e8f8df52b06f88df8629b6aa221196ca73d27c0)
+[ "$r" = 0 ] && [ "$("$T/up/bin/hako")" = "the new one" ] && [ "$(beside)" = 0 ] && [ "$(grep -c '^drwx------.* \.hako-update-' "$T/up/log")" = 2 ] \
+	&& ok "it is unpacked beside the old one, where nobody else can enter, and takes its place" || no "--update: $r, $(tail -1 "$T/up/out"), in $(tail -1 "$T/up/log")"
+
 start
 # 12-22: a page whose stream broke asks from the last event it had (SSE's Last-Event-ID) and
 # gets only what it missed; the first event says which it gets and how much of it is the past
@@ -124,6 +159,7 @@ post() { curl -s -H "$K" -X POST --data "$2" "$U/api/$1"; }
 # on a slow machine (arm64 under qemu) and read "no request" as "ran without asking"
 evn() { i=0; until [ "$(grep -c "$1" "$T/ev")" -ge "$2" ] || [ $i -ge 100 ]; do sleep 0.1; i=$((i+1)); done; }
 case $(curl -s -H "$K" "$U/api/state") in *'"remote":1'*'"yolo":0'*) ok "state says remote, auto off";; *) no "state did not report remote";; esac
+grep -q ':mode auto' "$T/serve.out" && ! grep -q 'ignored' "$T/serve.out" && ok "the start text says auto can be picked on the page" || no "the start text says auto is ignored"
 d0=$(dones); post prompt 'TOOL list it' >/dev/null; evn '"type":"tool_request"' 1
 [ "$(grep -c '"type":"tool_request"' "$T/ev")" = 1 ] && ok "auto mode from the rc still asks" || no "a tool ran without asking"
 post approve a >/dev/null; evn '"type":"done"' $((d0 + 1))
@@ -169,6 +205,17 @@ case "$r2" in *'"again":true'*) ok "a request asked again with its id is answere
 d0=$(dones); post prompt 'TOOL left' >/dev/null; evn '"type":"tool_request"' 5
 post steer 'LEFTOVER line' >/dev/null; post stop >/dev/null; evn '"type":"done"' $((d0 + 2))
 [ "$(dones)" -ge $((d0 + 2)) ] && grep -q '^\[user\] LEFTOVER line$' "$T/fake.log" && ok "a steer the turn never read runs next" || no "a steer was lost when the turn stopped"
+# 12-23: a stop at an approval left the reply's next call to be asked about; and one pressed
+# with nothing running stayed set, so the next prompt ended with nothing said or done
+a0=$(grep -c '"type":"tool_request"' "$T/ev"); d0=$(dones)
+post prompt 'BATCH [["list_dir",{"path":"."}],["read_file",{"path":"a.txt"}]]' >/dev/null
+evn '"type":"tool_request"' $((a0 + 1)); post stop >/dev/null; evn '"type":"done"' $((d0 + 1)); sleep 0.3
+[ "$(grep -c '"type":"tool_request"' "$T/ev")" = $((a0 + 1)) ] && [ "$(dones)" = $((d0 + 1)) ] \
+	&& ok "a stop at an approval asks about none of the reply's other calls" || no "after a stop the reply's next call was asked about"
+r0=$(grep -c '"type":"delta"' "$T/ev"); d0=$(dones); post stop >/dev/null; sleep 0.2
+post prompt 'TOOL after a stop' >/dev/null; evn '"type":"tool_request"' $((a0 + 2)); post approve y >/dev/null; evn '"type":"done"' $((d0 + 1))
+[ "$(grep -c '"type":"tool_request"' "$T/ev")" = $((a0 + 2)) ] && [ "$(grep -c '"type":"delta"' "$T/ev")" -gt "$r0" ] \
+	&& ok "a stop with nothing running leaves the next prompt alone" || no "a stop pressed at rest ended the next prompt"
 st=$(curl -s -H "$K" "$U/api/state")
 case $st in *'"places","'*|*'"find","'*) no "a remote device is offered places or find";;
 	*'"places":[]'*) ok "no places or find offered remotely";; *) no "places listed for a remote device";; esac
@@ -220,6 +267,17 @@ now=$(date +%s); touch -t 202001010000 "$T/p/chart.png"
 case "$(media "chart.png&since=$((now - 60))&until=$now")" in *200*) no "an old picture passed for one just made";; *) touch "$T/p/chart.png"; now=$(date +%s)
 	[ "$(media "chart.png&since=$((now - 60))&until=$now")" = "200 image/png" ] && ok "asked if a turn made it, only when it did" || no "a picture just made was refused";; esac
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$U/api/media?path=chart.png")" != 200 ] && ok "nor without the token" || no "media came without the token"
+# a phone's list of the folder opened a letter as an empty page: &text=1 sends a file of words
+# as text, and still nothing that is not words, nor from outside
+printf 'dear Mina\nthe pump is back\n' > "$T/p/letter.md"; printf 'ab\000cd' > "$T/p/blob.md"
+[ "$(media "letter.md&text=1")" = "200 text/plain; charset=utf-8" ] && cmp -s "$T/m" "$T/p/letter.md" && ok "a file of words comes as text when asked for so" || no "the letter did not come: $(media "letter.md&text=1")"
+case "$(media letter.md) $(media "blob.md&text=1") $(media "../out/o.png&text=1") $(media "$T/h/.hako/credentials&text=1")" in *text/plain*) no "text sent what it should not";; *) ok "only when asked, only words, only from the project";; esac
+# 12-26: a device may begin another session in a folder a terminal shares, and end that one.
+# Not here: nothing is shared by a relay, and this hako is nobody's second
+case "$(curl -s -X POST -H "$K" "$U/api/spawn")$(curl -s -X POST -H "$K" "$U/api/end")" in '{"ok":false}{"ok":false}') ok "no second session where nothing is shared, and no page ends a hako it did not begin";; *) no "spawn or end was taken: $(curl -s -X POST -H "$K" "$U/api/spawn")";; esac
+case "$(curl -s -H "$K" "$U/api/state")" in *'"spawn"'*|*'"end"'*|'') no "state offers a second session here, or hako is gone";; *) ok "and it runs on, offering neither";; esac
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$U/api/spawn")" = 401 ] || [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$U/api/spawn")" = 403 ] && ok "nor is it asked without the token" || no "spawn without the token: $(curl -s -o /dev/null -w '%{http_code}' -X POST "$U/api/spawn")"
+HOME="$T/h" "$BIN" --linked 'a;b/../c' </dev/null >/dev/null 2>&1; [ $? = 2 ] && ok "--linked takes only the name hako itself makes" || no "--linked took a strange name"
 post slash ':mode ask' >/dev/null; sleep 0.4
 d0=$(dones); n0=$(grep -c '"type":"tool_request"' "$T/ev"); post prompt 'QWENXML please' >/dev/null; evn '"type":"tool_request"' $((n0 + 1))
 grep '"type":"tool_request"' "$T/ev" | tail -1 | grep -q '"diff":"    + print' && ok "asked, the edit's diff rides the question" || no "the question had no diff"

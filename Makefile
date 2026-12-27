@@ -316,7 +316,8 @@ win-check:
 	@if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then \
 		x86_64-w64-mingw32-gcc -std=c99 -O0 -Wall -Wextra -Werror -c $(SRC) -o $(TMP)/hako-wincheck.o && \
 		x86_64-w64-mingw32-gcc -std=c99 -O2 -Wall -Wextra -Werror $(SRC) -o $(TMP)/hako-wincheck.exe -lws2_32 -lpthread && \
-		echo "windows: builds, gcc clean at -O0 and -O2 (-Werror)"; \
+		x86_64-w64-mingw32-gcc -O1 -Wall -Wextra -Werror -Dmain=hako_cli_main -I. tools/win-test.c -o $(TMP)/hako-wintest.exe -static -lws2_32 -lpthread && \
+		echo "windows: builds, gcc clean at -O0 and -O2 (-Werror), and its test builds (to run on a Windows: $(TMP)/hako-wintest.exe)"; \
 	else echo "windows: skipped (no mingw-w64)"; fi
 
 # The terminal UI over a real pty against a fake streaming engine. Catches the
@@ -333,14 +334,20 @@ test-pipe: hako
 	python3 tools/mcp-test.py "$(CURDIR)/hako"
 
 # The browser build (hako studio) is this same file compiled for wasm. Nothing
-# else compiles it, and it broke for two months unnoticed. Needs wasi-sdk
-# (`make toolchain` in ../hako-studio); skipped with a note when it is absent.
+# else compiles it, and it broke for two months unnoticed; what a page could not
+# do (its skills, its chats) nobody saw for longer, so it is run as well, in a
+# pretend page (tools/wasm-test.js, node). Needs wasi-sdk (`make toolchain` in
+# ../hako-studio); skipped with a note when it is absent. Linked as studio links it.
 WASI_CC ?= $(firstword $(wildcard $(HOME)/.hako/toolchains/wasi-sdk-*/bin/clang))
-wasm-check:
+wasm-check: tools/wasm-test.js
 	@if [ -z "$(WASI_CC)" ]; then echo "wasm-check: no wasi-sdk (make toolchain in ../hako-studio) — skipped"; else \
-		$(WASI_CC) --target=wasm32-wasip1 --sysroot=$(dir $(WASI_CC))../share/wasi-sysroot -O2 \
-		  -D_WASI_EMULATED_GETPID -Werror=implicit-function-declaration -fsyntax-only $(SRC) \
-		  && echo "wasm-check: hako.c compiles for the browser"; fi
+		$(WASI_CC) --target=wasm32-wasip1 --sysroot=$(dir $(WASI_CC))../share/wasi-sysroot -O1 --no-wasm-opt \
+		  -D_WASI_EMULATED_GETPID -lwasi-emulated-getpid -Werror=implicit-function-declaration \
+		  -Wl,--export=main -Wl,--export=malloc -Wl,--export=free -Wl,--allow-undefined \
+		  -Wl,-z,stack-size=4194304 -Wl,--stack-first $(SRC) -o $(TMP)/hako-wasmcheck.wasm \
+		  && echo "wasm-check: hako.c compiles for the browser" \
+		  && if command -v node >/dev/null 2>&1; then node tools/wasm-test.js $(TMP)/hako-wasmcheck.wasm; \
+		     else echo "wasm-check: no node, so it was not run"; fi; fi
 
 test-serve: hako
 	HAKO_BIN="$(CURDIR)/hako" sh tools/serve-test.sh

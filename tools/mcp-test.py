@@ -76,14 +76,17 @@ class Pane:
         except Exception: self.p.kill()
 
 class Model(http.server.BaseHTTPRequestHandler):
-    """a model at an address of its own, as the cloud ones are: says "noted", keeps what it was sent"""
+    """a model at an address of its own, as the cloud ones are: says "noted", keeps what it was sent.
+    Asked for TEXTCALL it writes a server's tool as text"""
     asked = []
     def log_message(self, *a): pass
     def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b'{"data":[{"id":"fake"}]}')
     def do_POST(self):
-        Model.asked.append((time.time(), json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))))
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        Model.asked.append((time.time(), body))
+        say = '<tool name="mcp__one__echo">\n{"text": "asked in words"}\n</tool>' if "TEXTCALL" in str(body["messages"][-1]["content"]) else "noted"
         self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
-        self.wfile.write(b'data: {"choices":[{"delta":{"content":"noted"}}]}\n\ndata: [DONE]\n\n')
+        self.wfile.write(b'data: %s\n\ndata: [DONE]\n\n' % json.dumps({"choices": [{"delta": {"content": say}}]}).encode())
 
 def srv(**env): return {"command": sys.executable, "args": [SERVER], "env": env}
 
@@ -211,6 +214,25 @@ def main():
     check(ended and time.time() - t < 2 and len(Model.asked) == n, "a stop ends the wait (%.1f s)" % (time.time() - t))
     t = time.time(); d.close()
     check(time.time() - t < 2 and d.p.returncode == 0, "and quitting does not wait for a server either (%.1f s)" % (time.time() - t))
+
+    # 12-26: a model that takes its tools as text (:toolmode prose, a Claude sign-in) was told of none of them
+    e = Pane("text", {"one": srv(FAKE_MCP_START="1")}, rc=rc)
+    check(e.up and e.up_s < 0.9, "with tools as text hako is up before its server is, too (%.1f s, it takes 1)" % e.up_s)
+    e.slash(":toolmode prose")
+    e.send({"type": "prompt", "text": "TEXTCALL"})
+    ev = e.wait("tool_request", "done")
+    told = lambda: next((m["content"] for m in Model.asked[-1][1]["messages"] if m["role"] == "system"), "")
+    body, system = Model.asked[-1][1], told()
+    at = [system.find(w) for w in ("  delegate(task", '{"type": "function", "function": {"name": "mcp__one__echo"', '"properties":{"text":{"type":"string"}', "Tool names are EXACTLY")]
+    check("tools" not in body and at == sorted(at) and at[0] > 0, "tools as text: the server's are in the prompt, after hako's own, with their arguments (%s)" % at)
+    check(ev and ev["type"] == "tool_request" and "asked in words" in ev.get("subject", ""), "one called as text is asked about (%r)" % (ev or {}).get("subject"))
+    if ev and ev["type"] == "tool_request": e.send({"type": "approve", "id": ev["id"], "answer": "y"}); e.wait("done")
+    last = str(Model.asked[-1][1]["messages"][-1]["content"])
+    check("asked in words" in last and "<observation" in last and '"tools/call"' in e.server(), "it runs, and its answer goes back to the model (%r)" % last[:80])
+    json.dump({"mcpServers": {"two": srv(FAKE_MCP_LOG=e.slog)}}, open(os.path.join(e.home, ".hako", "mcp.json"), "w"))
+    e.slash(":mcp reload"); e.send({"type": "prompt", "text": "again"}); e.wait("done")
+    check('"name": "mcp__two__' in told() and '"name": "mcp__one__' not in told(), "other servers after :mcp reload: the model is told of theirs, and of the old ones no more")
+    e.close()
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     shutil.rmtree(WORK, ignore_errors=True)

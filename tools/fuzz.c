@@ -24,6 +24,20 @@ static const char *SEEDS[] = {
 	"data: {\"choices\":[{\"delta\":{\"content\":\"hi\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"x\\\"}\"}}]}}]}",
 	"data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}",
 	"{\"content\":[{\"type\":\"text\",\"text\":\"a\\u00e9\\ud83d\\ude00\"},{\"type\":\"tool_use\",\"name\":\"glob\",\"input\":{\"pattern\":\"*.c\"}}]}",
+	/* a whole Claude reply as its server sends one: a thought, words, a call in pieces */
+	"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9,\"cache_read_input_tokens\":4}}}\n"
+	"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n"
+	"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"a \\\"b\\\"\"}}\n"
+	"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"Zm9v+/=\"}}\n"
+	"data: {\"type\":\"content_block_stop\",\"index\":0}\n"
+	"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n"
+	"data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"\\n\\nhi \\ud83d\\ude00\"}}\n"
+	"data: {\"type\":\"content_block_stop\",\"index\":1}\n"
+	"data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"grep\",\"input\":{}}}\n"
+	"data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"pattern\\\": \"}}\n"
+	"data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"x\\\\\\\"y\\\"}\"}}\n"
+	"data: {\"type\":\"content_block_stop\",\"index\":2}\n"
+	"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":7}}\n",
 	"{\"data\":[{\"id\":\"claude-haiku-4-5\"},{\"id\":\"gpt-4o\"},{\"id\":\"x\"}]}",
 	"# Title\n## sub\n- [ ] one\n- [x] two\n1. **bold** `code` *em* [l](http://x)\n```c\nint x;\n```\n---\n",
 	"<html><head><script>x</script></head><body><p>a &amp; b &#x41; &lt;</p><br/></body></html>",
@@ -51,7 +65,8 @@ static const char *DICT[] = {
 	"{", "}", "[", "]", "\"", "\\", "\\\"", "\\\\", "\\u", "\\ud83d", ":", ",", "(", ")", "=",
 	"data: ", "\n", "\r\n", "```", "**", "`", "#", "- [ ] ", "&amp;", "&#", "<", ">", "\t",
 	"\xE7\xAE\xB1", "\xF0\x9F", "\xC3", "\"content\"", "\"text\"", "\"input\"", "\"type\"",
-"\"role\":\"user\"", "\"role\":\"assistant\"", "\"by\"", "\"to\"", "R", "E", "\r\n\r\n", "Host: ", "Origin: ", "X-Hako-Token: ", "hako_token=", "?", "&", "%", "\"tool_calls\"", "\"tool_call_id\"",
+	"\"content_block_start\"", "\"content_block_delta\"", "\"content_block_stop\"", "\"message_delta\"", "\"partial_json\"", "\"signature\"", "\"thinking\"", "\"tool_use\"",
+	"\"role\":\"user\"", "\"role\":\"assistant\"", "\"by\"", "\"to\"", "R", "E", "\r\n\r\n", "Host: ", "Origin: ", "X-Hako-Token: ", "hako_token=", "?", "&", "%", "\"tool_calls\"", "\"tool_call_id\"",
 };
 #define NDICT (int)(sizeof(DICT) / sizeof(DICT[0]))
 
@@ -122,12 +137,15 @@ static void run_one(const char *s, size_t len) {
 	{ char **k = NULL, **v = NULL; int n = hkJsonObjectEntries(s, &k, &v);
 	  for (int i = 0; i < n; i++) { free(k[i]); free(v[i]); } free(k); free(v); }
 	{ const char *p = s; size_t l; int guard = 0; while (hkJsonArrayNext(&p, &l) && ++guard < 4096) {} }
-	{ hkSseAcc a; memset(&a, 0, sizeof(a));
+	for (int wire = 0; wire < 2; wire++) {       /* OpenAI's chunks, then Anthropic's events */
+	  hkSseAcc a; memset(&a, 0, sizeof(a)); a.anthropic = wire;
 	  char line[4096]; const char *p = s;
 	  while (*p) { const char *e = strchr(p, '\n'); size_t n = e ? (size_t)(e - p) : strlen(p);
 		if (n >= sizeof(line)) n = sizeof(line) - 1; memcpy(line, p, n); line[n] = '\0';
 		free(hkSseFeed(&a, line)); p += n; if (*p == '\n') p++; else if (!e) break; }
-	  free(hkSseFinish(&a)); hkSseFree(&a); }
+	  char *body = hkSseFinish(&a);
+	  if (body) { free(hkExtractContentArray(body)); free(hkExtractRawJsonArray(body, "content")); }
+	  free(body); hkSseFree(&a); }
 	{ char *eng = NULL; free(hkHakmReply(s, &eng)); free(eng); free(hkHakmReply(s, NULL)); }
 	free(hkResponsesItems("assistant", s));
 	free(hkResponsesItems("tool", s));
@@ -135,6 +153,7 @@ static void run_one(const char *s, size_t len) {
 	{ char who[24]; hkRowField(s, "by", who, sizeof who); hkRowField(s, "to", who, sizeof who); }
 	free(hkPlainShown(s));
 	{ char *c = strdup(s); if (c) { hkDropLinesTo(c, "sho"); free(c); } }
+	{ char *c = strdup(s); if (c) { hkJsonTight(c); if (strlen(c) > len) abort(); free(c); } }
 	{ char *c = strdup(s), *save = c, *l, *lines[64]; int n = 0;   /* a session log, as a resume reads it */
 	  while (c && n < 64 && (l = hkNextLine(&save)) != NULL) lines[n++] = l;
 	  free(hkResumeDigest(lines, n, n > 1 ? 1 : -1)); free(c); }

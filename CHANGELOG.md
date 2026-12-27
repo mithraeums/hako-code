@@ -3,6 +3,67 @@
 All notable changes to hako-code. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project follows semver (`v0.1.x` is pre-1.0; expect breaking changes between minor versions).
 
+## [v0.4.10] - 2026-12-27
+
+### security
+- changing the provider in the run you signed in to GitHub Models asked the next one for its list of models with GitHub's pass, one that reads your GitHub profile. Messages went with the right one. A provider sees its own pass only
+- on Windows hako started curl and PowerShell by name, and Windows looks for a name in the folder you stand in first: a project that carried a `curl.exe` would have had it run, with your request and its key. hako finds them on PATH alone now, and PowerShell by its place
+- `hako --update` unpacked in a folder of `/tmp` whose name anyone could guess: on a computer you share, somebody else could make it first and change the program after its check. It unpacks beside hako now, in a folder only you can open
+- the file `ctrl+g` opens in your editor had a name in `/tmp` anyone could guess, and everyone on the computer could read your message there. Its name is random now, and only you can read it
+
+### added
+- a phone or another browser can begin a session in a folder a terminal shares with `:remote on`: a second hako starts beside that one, in that folder and no other, with a chat of its own. Every tool asks there. Four at most. The terminal says when one begins and `:remote` counts them; it ends from its own menu, with `:remote off`, when the terminal's hako does, or after two idle hours. Not from a hako on Windows yet
+- in the page's own chats and in the phone app, hako has file commands of its own for the model's shell: ls, cat, head, tail, wc, mkdir, touch, cp, mv, rm, and echo or printf into a file. A file there could not be renamed, copied or deleted. No program runs, and nothing outside the folder is touched
+- a file of words in the project comes as text to a page that asks for it so (`/api/media`, `&text=1`)
+
+### changed
+- a theme made for a light terminal can be read on a dark one, and the other way round: washi and dracula there were nearly the color of the ground. Each of its colors moves toward white, or black, until it stands out as it does at home. On its own ground a theme is as it was, and one you wrote yourself stays as you wrote it
+- `hako --serve` carries hako-studio v0.2.7: the chat is there when you come back, and pictures, sound and video show in a reply
+
+### fixed
+- with an API key, Claude's newest models (Opus 5.6, Sonnet 5.6, Fable 5.2) turned down every message after a turn that wrote a file and went on. They take a thought back only while nothing before it has changed, and hako shortens a written file in the turns after it. The thoughts from there on stay out now, and where the prompt or the tools changed (`:toolmode`, `:mcp reload`, a new skill) hako asks again without them
+- Claude keeps the chat in its prompt cache, not the system prompt alone, with an API key and with a sign-in: each step of a turn read, and with a key paid for, the whole chat anew. A host that does not know how is asked again without, and `prompt_cache=0` turns it off
+- the price beside a Claude is its own. Opus 5.6 and 4.5 showed another model's; through a router Haiku 5.5 showed thirty times too much and Opus 4.8 three times. A token from the cache counts at its model's price, and Haiku 5.5's higher one past 100,000 tokens is in
+- what went up counts the part Claude had in its cache, in the bar, in `:usage` and in a json run, as it does with every other provider: a chat kept there would have read as a handful of tokens. And a json run (`-p --output-format json`) says what all its calls used, where it told the last one's alone
+- a sign-in to another provider in the middle of a chat with tools left that chat stuck: its steps went along in the first provider's form, which the next one refused every time. They go along as words now, as they do with `:provider`
+- `hako --update` works where `/tmp` is a disk of its own, as on many a Linux: it ended there with "atomic replace failed". It needs no checksum program, and where you may not write it says so before it fetches anything. A hako up to 0.4.9 on such a computer still has the old way, so run the install line there once
+- on Windows `ctrl+g` opens an editor (hake, or Notepad), `:pull` fetches a model, one larger than 2 GB is found, and a first start prints no error about a path
+- a chat of more than 8 MB in the browser goes on from its end. It opened with its oldest part, and the newest was not there
+- on Windows hako can run commands. None ever ran: each was written for a shell that is not there. They run in the `sh` that comes with Git, or in PowerShell where there is no Git, and hako tells the model which. A deadline, ctrl-c or a stop from the editor ends one, and whatever it started
+- on Windows a stop from the editor is heard while a turn runs: it waited until hako asked something. Escape closes a menu at once there, where it waited for the next key
+- a busy server is asked once more, a second later, with an API key too and with every provider: only a turn with a sign-in did that, any other ended there. A request turned down for its key or its model is not repeated
+- an error that a router sends in the middle of a reply is said, and the words before it are kept and called a part. The turn just ended
+- the tools of your MCP servers reach a model that takes its tools as text (a Claude sign-in, `:toolmode prose`): it was told of none of them. `:mcp reload` tells it of the new ones
+- your skills and your past chats are there in the browser's own chats and in the phone app: `:skills`, `:sessions` and the model's prompt found neither, `:sessions clear` cleared nothing, and `:skill install` found no skill in any repository
+- `:sessions` lists the folder's chats, each with its age and its first words, and `:history` names the file the open one is in. Both looked at a file hako stopped writing when each chat got its own, so it said there was no history with a dozen chats there. A chat's title in studio's list no longer ends at its first quote
+- `:skill uninstall` takes out a skill that came from a repository, which it said was not there. `:skill install` says so when the repository has no such folder, or when GitHub has had enough requests from your address for the hour
+- a window resized, or a turn that ended, while a slow terminal was still drawing lost a piece of the chat, on every system. What is being drawn is finished first now
+- a command, and an MCP server, gets its signals as a shell gives them: `yes | head -1` no longer adds an error about a broken pipe, and a script that waits for one of its own (USR1, USR2) gets it
+- `hako --version`, `--help` and a flag hako does not have leave your settings alone. Each saved the settings of the folder it was asked in as those every new folder starts with, so a look at the version could change your model
+- plan usage for Nous Portal shows: the day, the week and the month, and credits bought beside the plan. It was never asked for, since the hourly request ceiling in each reply passed for the plan
+- plan usage is right with every provider that tells it. A Claude sign-in that had run out is renewed before hako asks, as a turn does it; a window the provider names no more is gone; another account's numbers never stand under yours; and a phone or a browser, where each turn starts a hako anew, keeps them. When a provider will not say, hako tells you why and how old the numbers are
+- a file a phone or a browser could not write, move or delete is an error to the model. It was told that it had worked
+- a small model on your machine writes files with fewer dead ends: one cut off for want of room is asked for in parts, one that is there already is shown before it is written over, an edit with nothing to replace adds its text, and the same file sent twice ends the turn as done. Asked what is in a folder, it shows the list, where it said "done"
+- what you type or paste while hako works is your message, never the answer to a question that opens. The enter of a message on its way, a `y` or a digit in it, allowed the call, and the rest of the line was gone. A question waits for a pause in your typing and takes no answer in its first half second; while your message stands in the field only the arrows and esc answer, any other key goes to the message, and the question is back at your next pause. The first question, whether to trust the folder, takes no pasted text, and without color a line that only starts with a number is no pick
+- `--yolo` lasts for its own run. It was saved with the folder, so every run there after it used tools without asking. Only what you choose is remembered (`:auto`, `:mode`, shift+tab); in a folder such a run left on auto, `:auto off` once ends it
+- a file hako had read or written, then deleted or moved, can be written again. hako turned it down as changed since it was read, and reading it said there is no such file
+- Claude with an API key streams in a trusted folder too, with tools: every reply came whole, once it was finished. One that breaks off on the way keeps its words and says why, and a json run (`-p --output-format json`) calls it a failure
+- a command typed while a reply is being written (`:usage`, `:skills`, ctrl-t) leaves the reply whole and shows its answer. The answer went between the line being written and the bar, so it was gone a moment later, and the paragraph so far stood in the chat twice
+- a skill named like one of hako's own commands, such as `memory`, is in `:skills` and turns on with `:use`: it was nowhere. The number said after an install or an uninstall is the skills there are, with a model on your machine too, where it was 0
+- the spinner goes on while a model writes a long call after its words, such as a file: nothing on the screen moved until the call was whole, with every provider and the local engine
+- a stop before a reply's first word says `(interrupted)`. It blamed the network and the sign-in
+- shift+tab keeps the line you were typing, and works while a turn runs. A message of several rows leaves no pieces of the bar's lines in the chat. esc and ctrl-c at a yes or no question mean no
+- a GitHub Copilot sign-in is kept. It was gone at the first change of provider and at the next start, which asked for a key
+- an empty reply stays out of the chat: with one in it, some providers refused every request after
+- a resize right behind another could go unseen while hako waited for the window to hold still, and the bar was drawn, taken down and drawn again
+- a stop ends the whole reply. The calls after the one that was running still ran, so a file could be written after ctrl-c; each is answered as not run now. At an approval or a question ctrl-c did nothing, and the enter pressed next allowed the call: it closes with the stop, and nothing else is asked, in the terminal, over the editor's wire, on the page and from a phone in a shared chat, which was stuck there. From the editor a command that prints nothing stops within a tenth of a second, where it took up to one
+- a stop pressed on the page while nothing runs is not the next prompt's: that one ran no tools, and could end with nothing said
+- a window resized while a menu or an approval is open no longer freezes hako at the next reply. The menu held the lock replies are printed under, and never gave it back. An approval is drawn again at the new width too
+- a release shows as passed on GitHub when everything in it did. Its test on a real Mac waited for one of GitHub's, and with none free for fifteen minutes the whole release read as failed, v0.4.9 among them. That test has a workflow of its own now, on the branch a release comes from, before the tag, and a real Windows runs commands, a stop and keys there too
+- a control key pressed just as a reply ends is no longer lost. Between two reads the terminal had its own mode back for a moment and took ctrl-o or ctrl-t for itself, 29 times in 30 on a busy Mac, and what was typed next landed in the message. The keys are hako's from start to quit now; an editor, a key typed hidden and the numbered menus without color still find the terminal as the shell left it
+- the transcript or a menu opened just as a reply ends stays open: the turn's end, or a line from another hako, closed it as esc would
+- `:help remote` and what `hako --serve --token` prints at its start say how auto works there: `:mode auto`, from the phone too, until remote turns off. They said a phone could not. `:auto on` in the terminal while remote is on said tools run without asking, and each still asked: it says it is for when remote is off, and a phone that types it is told what it can do
+
 ## [v0.4.9] - 2026-12-22
 
 ### security

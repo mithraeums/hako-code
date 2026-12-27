@@ -10,12 +10,17 @@ no weights, no model and no GPU. The reply is chosen by the LAST user message:
   "SLOW"        -> the same short answer after 30 s (a cold local model)
   "ECHO"        -> a reply that repeats an <observation> before its sentence (small models do)
   "QWENXML"     -> a write_file call as Qwen3.5 writes it (<tool_call><function=...><parameter=...>)
+  "AGAIN"       -> a file, and the same file again after every result (a small model does)
+  "LOOKDONE"    -> reads seen.txt and says only "done"; "LOOKTWICE" -> asks for the same list for ever
+  "...the files here", "try again" -> a list_dir call, then "Done" with no list in it
+  "CUTOFF"      -> a file that stops in the middle, whole when asked again ("CUTOFF twice": cut then too)
   "DRIP"        -> one line streamed slowly, so another hako can write while it is half shown
   "LONGLIST"    -> thirty numbered bullets, a reply still printing a few seconds in
   "WORDS<n>"    -> one paragraph of n numbered words, then a short line
   "BIGREPLY"    -> 120 short paragraphs, 10 KB; "BIGCMD" -> a run_shell call 3 KB long, its end marked
   "MCP <name> <arguments>" -> a call to that MCP tool, the arguments as they are written
   "CALLS <json>" -> calls one after another in one turn: [[name, arguments], ...]
+  "BATCH <json>" -> the same calls, all in one reply
   "SLEEPCMD"    -> a run_shell call that takes 20 s
   "ESCAPES"     -> a reply that holds commands to the terminal: the clipboard, a clear, a title
   "GREET"       -> a word, then a line to the other hako on the chat ("@sho2 hi from sho")
@@ -35,12 +40,15 @@ if "--info" in sys.argv[1:]:                   # what the weights' template want
 log = open(os.environ.get("FAKE_LOG", "/dev/null"), "a")
 inp, out = sys.stdin.buffer, sys.stdout.buffer
 calls = []
+looks = []
 def reply_for(last, system=""):
     import re
     if last.startswith("CALLS "): calls[:] = json.loads(last[6:])
     if calls and ("observation" in last or last.startswith("CALLS ")):
         name, args = calls.pop(0)
         return '<tool_call>%s</tool_call>' % json.dumps({"name": name, "arguments": args})
+    if last.startswith("BATCH "):
+        return "\n".join('<tool_call>%s</tool_call>' % json.dumps({"name": n, "arguments": a}) for n, a in json.loads(last[6:]))
     if "ESCAPES" in last:
         return "before \x1b]52;c;aGFja2Vk\x07 mid \x1b[2J\x1b[H \x1b]0;gotcha\x07 after \u009b2J end\nand `\x1b[8mhid\x1b[0m` a line\n```\ncode \x1b]52;c;aGFja2Vk\x07 here\n```"
     if "SLEEPCMD" in last:
@@ -83,7 +91,27 @@ def reply_for(last, system=""):
     if "ASK" in last:
         return ('<tool_call>{"name": "ask_user", "arguments": {"question": "which one?", '
                 '"options": "red\\nblue"}}</tool_call>')
-    if "QWENXML" in last:
+    if "LOOKDONE" in last:
+        looks[:] = ["done"]
+        return '<tool_call>{"name": "read_file", "arguments": {"path": "seen.txt"}}</tool_call>'
+    if "LOOKTWICE" in last: looks[:] = ['<tool_call>{"name": "list_dir", "arguments": {"path": "."}}</tool_call>'] * 3
+    if looks and ("LOOKTWICE" in last or "observation" in last): return looks.pop(0)
+    if last.strip() in ("can you list the files here", "try again"): return '<tool_call>{"name": "list_dir", "arguments": {"path": "."}}</tool_call>'
+    if "LOOKAGAIN" in last: return '<write_file path="look.txt">\nx\n</write_file>'
+    if "bytes to look.txt" in last or "look.txt" in last and "observation" in last or "already ran" in last: return '<tool_call>{"name": "list_dir", "arguments": {"path": "."}}</tool_call>'
+    if "ADDTO" in last: return '<tool_call>{"name": "edit_file", "arguments": {"path": "%s", "old": "", "new": "sunscreen"}}</tool_call>' % last.split()[1]
+    if "OVERWRITE" in last: return '<write_file path="kept.txt">\nsunscreen\n</write_file>'
+    if "It holds:" in last and "q.py" not in last: return '<write_file path="kept.txt">\nmilk\neggs\nsunscreen\n</write_file>'
+    if "NOACT" in last: return "Done."                      # said, not done
+    if "you called no function" in last: return '<write_file path="acted.txt">\nmilk\nsunscreen\n</write_file>'
+    if "AGAIN" in last or "bytes to again.txt" in last or "again.txt already holds" in last:
+        return '<write_file path="again.txt">\nsame text\n</write_file>'
+    if "CUTOFF" in last or "was cut off" in last:             # a file longer than the window, however often it is asked
+        if "CUTOFF twice" in last: calls[:] = ["cut"]
+        if "was cut off" in last and not calls: return '<write_file path="cut.txt">\nshort\n</write_file>'
+        calls[:] = calls if "was cut off" not in last else []
+        return '<write_file path="cut.txt">\n' + "a line of the file\n" * 40
+    if "QWENXML" in last or "q.py already exists" in last:      # a file it never opened is shown first: it writes again
         return ('I will write it.\n<tool_call>\n<function=write_file>\n<parameter=path>\nq.py\n</parameter>\n'
                 '<parameter=content>\nprint("q")\n</parameter>\n</function>\n</tool_call>')
     if "ECHO" in last:

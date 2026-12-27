@@ -63,7 +63,7 @@ def fresh(files=(), auto=True):
     if os.path.exists(FAKE_LOG): os.remove(FAKE_LOG)
 
 class Run:
-    def __init__(self, engine="fakehakm.py", answer=None, ahead=b""):
+    def __init__(self, engine="fakehakm.py", answer=None, ahead=b"", args=()):
         # HistoryScreen, not Screen: a plain Screen DISCARDS rows that scroll off,
         # which is exactly where a duplicated chat hides. Three 'fixes' shipped
         # green against a Screen while the user was looking at the scrollback.
@@ -78,7 +78,7 @@ class Run:
             env = dict(os.environ, HOME=HOME, HAKO_HAKM=os.path.join(HERE, engine), FAKE_LOG=FAKE_LOG,
                        TERM="xterm-256color", COLORTERM="truecolor", HAKO_TRUECOLOR="1",
                        PATH=LOOKBIN + os.pathsep + os.environ.get("PATH", ""), FAKE_LOOK=LOOK)
-            os.execve(HAKO, [HAKO], env)
+            os.execve(HAKO, [HAKO, *args], env)
         self.pid, self.fd = pid, fd
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
     def pump(self, secs, idle_cb=None, idle=0.02):
@@ -134,6 +134,12 @@ def start(files=(), engine="fakehakm.py", auto=True):
     fresh(files, auto)
     r = Run(engine); r.wait_for("Trust this directory", 10); r.send("y\r"); r.wait_for("▶▶", 10)
     return r
+
+def asks(r, what="Allow?", secs=20):
+    """A question of the turn's is up, and old enough to take an answer (its first half
+    second takes none: 3k4)."""
+    up = r.wait_for(what, secs, fatal=False); r.pump(0.7)
+    return up
 
 def settle(r, secs=4.0):
     """Wait until the turn has really finished. Sending the next prompt too
@@ -333,13 +339,18 @@ r.send("\x1b[200~first half\nsecond"); r.wait_for("worked for", 20); r.pump(1.5)
 check(any("[pasted #5, 3 lines]" in l for l in r.lines()) and "[user] second" not in asked() and "[user]  half" not in asked(),
       "a turn that ends in the middle of a paste does not send its lines", r)
 r.close()
-fresh(); _ed = os.path.join(WORK, "ed.sh"); open(_ed, "w").write("#!/bin/sh\nprintf ' and\\n\\tmore\\n' >>\"$1\"\n"); os.chmod(_ed, 0o755)
+fresh(); _ed = os.path.join(WORK, "ed.sh"); open(_ed, "w").write("#!/bin/sh\nstty -a >\"$0.tty\"\nls -l \"$1\" >\"$0.ls\"\nprintf ' and\\n\\tmore\\n' >>\"$1\"\n"); os.chmod(_ed, 0o755)
 os.environ["HAKO_EDITOR"] = _ed
 r = Run(); r.wait_for("Trust this directory", 10); r.send("y\r"); r.wait_for("▶▶", 10)
 r.send("this\x07"); r.pump(1.2)
 check(any("[text #1, 2 lines]" in l for l in r.lines()), "what an editor sends back stands in the field by name too", r)
 r.send("\r"); r.wait_for("worked for", 20); settle(r)
 check("[user] this and\n\tmore\n" in asked(), "and goes with its lines")
+_tty = open(_ed + ".tty").read().split()
+check("icanon" in _tty and "echo" in _tty, "the editor found the terminal as the shell left it")
+_ls = open(_ed + ".ls").read().split()        # 12-26: it was /tmp/hako-compose-<pid>.md, for everyone to read
+check(_ls[0].startswith("-rw-------") and re.search(r"hako-compose-[A-Za-z0-9]{6}\.md$", _ls[-1]) and not os.path.exists(_ls[-1]),
+      "what you write there is in a file only you can read, by a name nobody can guess, and gone after (%s %s)" % (_ls[0], _ls[-1]))
 del os.environ["HAKO_EDITOR"]
 r.close()
 
@@ -350,10 +361,10 @@ r.close()
 # waiting for a "y" the other reader had eaten.
 r = start(auto=False)
 r.send("TWOTOOLS please\r")
-r.wait_for("Allow?", 20); r.pump(0.4)
+asks(r)
 r.send("\r")                     # the gate is a picker: enter = allow once
 r.wait_for("read_file", 20)
-r.wait_for("Allow?", 20); r.pump(0.4)
+asks(r)
 # The approval header and diff were printed bare: with the bar up (the second
 # approval of a turn) they landed on its rows, the bar's erase took the header,
 # and the bar's top rule was left stranded above the popup.
@@ -374,7 +385,7 @@ r.close()
 os.environ["HAKO_FAKE_DELAY"] = "3"
 r = start(auto=False)
 r.send("TOOL please\r")
-r.wait_for("Allow?", 20); r.pump(0.4); r.send("\r")
+asks(r); r.send("\r")
 r.wait_for("alpha.txt", 20); r.pump(1.2)          # the follow-up call is still waiting
 _bar = [l for l in r.lines() if l.count("\u2500") >= 20 and not any(c in l for c in "\u256d\u256e\u2570\u256f")]
 check(len(_bar) == 2, "the bar is back while the model works after an approval (%d rules)" % len(_bar))
@@ -396,13 +407,13 @@ def st_wait(r, last, secs=20):                # the report is the signal: a load
     end = time.time() + secs
     while time.time() < end and st7501(r.raw)[-1:] != [last]: r.pump(0.2)
 r = start(auto=False)
-r.send("TOOL please\r"); r.wait_for("Allow?", 20); r.pump(0.4); r.send("\r")
+r.send("TOOL please\r"); asks(r); r.send("\r")
 r.wait_for("Done. The directory", 30); settle(r); r.close(); r.pump(0.5)
 check(st7501(r.raw) == [], "outside Rex hako sends no status report")
 os.environ["TERM_PROGRAM"] = "rex"
 r = start(auto=False)
 check(st7501(r.raw) == [b"app=hako:state=idle"], "in Rex hako starts idle (%r)" % st7501(r.raw))
-r.send("TOOL please\r"); r.wait_for("Allow?", 20); r.pump(0.4)
+r.send("TOOL please\r"); asks(r)
 check(st7501(r.raw)[-2:] == [b"app=hako:state=working", b"app=hako:state=blocked:kind=permission"],
       "a turn says working, and the approval says it waits on you (%r)" % st7501(r.raw)[-2:])
 check(st_why(r.raw).startswith("allow ") and st_why(r.raw).endswith("?"),
@@ -415,7 +426,7 @@ check(st7501(r.raw)[-2:] == [b"app=hako:state=working", b"app=hako:state=done"],
 asked = []
 for _ in range(3):
     m = len(r.raw)
-    r.send("ASK me\r"); r.wait_for("Which one?", 20); st_wait(r, b"app=hako:state=blocked:kind=question")
+    r.send("ASK me\r"); asks(r, "Which one?"); st_wait(r, b"app=hako:state=blocked:kind=question")
     blocked = st7501(r.raw)[-1:] == [b"app=hako:state=blocked:kind=question"] and "which one?" in st_why(r.raw).lower()
     r.send("\r"); st_wait(r, b"app=hako:state=done")
     asked.append((blocked, st7501(r.raw[m:])[-1:] == [b"app=hako:state=done"]))
@@ -455,11 +466,115 @@ check(seg.startswith(b"\x1b[?2026h\x1b[?25l") and seg.endswith(b"\x1b[?25h\x1b[?
 r.send("\x1b"); r.pump(0.5); r.close()
 os.environ["HAKO_FAKE_DELAY"] = "0"
 r = start(auto=False)                        # an approval's menu has no command around it: its own frames
-r.send("TOOL please\r"); r.wait_for("Allow?", 20); r.pump(0.6)
+r.send("TOOL please\r"); asks(r)
 n = len(r.raw); r.send("\x1b[B"); r.pump(0.8); seg = r.raw[n:]
 check(seg.startswith(b"\x1b[?2026h\x1b[?25l") and seg.endswith(b"\x1b[?25h\x1b[?2026l") and seg.count(b"\x1b[?2026h") == 1,
       "an approval's menu key repaints as one frame too (%r ... %r)" % (seg[:16], seg[-16:]))
 r.send("\x1b[A\r"); r.wait_for("Done. The directory", 30); r.close()
+
+# ---- 3k2d. ctrl+c ends what is left of the reply. The calls after the running one still ran,
+# a file written after it; and at an approval or a question it did nothing, so the enter
+# pressed next allowed the call (12-23)
+_batch = "BATCH " + json.dumps([["run_shell", {"cmd": "sleep 9"}], ["write_file", {"path": "late.txt", "content": "x"}]])
+for auto, text, at, what in ((True, _batch, "run_shell(", "ctrl+c while a command runs: the next call does not"),
+                             (False, _batch, "Allow?", "ctrl+c at an approval closes it, and nothing else is asked or run"),
+                             (False, "ASK me", "Which one?", "ctrl+c at a question of the model's closes it too")):
+    r = start(auto=auto)
+    r.send(text + "\r"); r.wait_for(at, 20); r.pump(0.6); r.send("\x03")
+    over = r.wait_for("(interrupted)", 6, fatal=False)
+    check(over and not os.path.exists(os.path.join(PROJ, "late.txt")) and not any("enter select" in l for l in r.lines()), what, r)
+    r.close()
+# an approval belongs to the turn's own thread, which never hears of a resize
+r = start(auto=False)
+r.send("TOOL please\r"); asks(r)
+widest = lambda: max(l.count("\u2500") for l in r.lines())
+w0 = widest(); r.resize(COLS + 20); r.pump(0.8)
+check(widest() == w0 + 20 and sum("Allow?" in l for l in r.lines()) == 1, "a resize draws an approval again, once, at the new width (%d, was %d)" % (widest(), w0), r)
+r.send("\r"); check(r.wait_for("Done. The directory", 20, fatal=False), "and it still takes its answer", r)
+r.close()
+
+# ---- 3k4. what you type or paste while hako works is your message, not an answer. A question
+# that opened under your fingers took the enter for a yes, and so did a digit in a paste (12-24)
+_late = "BATCH " + json.dumps([["write_file", {"path": "late.txt", "content": "x"}]])
+_wrote = lambda name="late.txt": os.path.exists(os.path.join(PROJ, name))
+_field = lambda r, text: any(text in l for l in r.field_rows())
+def _until(r, cond, secs=20):
+    end = time.time() + secs
+    while time.time() < end and not cond(): r.pump(0.02)
+    return cond()
+def _slow(r, text):
+    for ch in text: r.send(ch); r.pump(0.06)
+def _asked(r): return any("Allow?" in l for l in r.lines())
+_users = lambda: open(FAKE_LOG).read() if os.path.exists(FAKE_LOG) else ""
+r = start(auto=False)
+r.send(_late + "\r"); _until(r, lambda: _asked(r)); r.send("\r"); r.pump(0.8)
+check(_asked(r) and not _wrote(), "an enter that lands as a question opens is not its answer", r)
+_slow(r, "now 3 more")
+check(not _asked(r) and _field(r, "now 3 more"), "a message begun at a question goes to the field, the question steps aside", r)
+check(_until(r, lambda: _asked(r) and _field(r, "now 3 more"), 6), "and comes back at your pause, the message still there", r)
+r.pump(0.7); r.send("\x1b[200~2 by\n1 night\x1b[201~"); r.pump(0.8)
+check(not _wrote(), "a paste with a digit in it answers nothing", r)
+_until(r, lambda: _asked(r), 6); r.pump(0.7); r.send("\r"); r.pump(0.8)
+check(not _wrote(), "an enter then sends the message, it does not allow the call", r)
+_until(r, lambda: _asked(r), 6); r.pump(0.7); r.send("\r")
+check(_until(r, _wrote, 8), "with nothing being written, enter answers", r)
+check(_until(r, lambda: "[user] now 3 more\n2 by\n1 night" in _users()), "and the message reached the model whole", r)
+r.close()
+r = start(auto=False)
+r.send(_late + "\r"); r.pump(0.1); _slow(r, "and tell me when it is all done")
+check(not _asked(r) and _field(r, "and tell me when it is all done"), "no question opens in the middle of a message", r)
+_until(r, lambda: _asked(r), 6); r.pump(0.7); r.send("\x1b[B\x1b[A"); r.pump(0.3); r.send("\r")
+check(_until(r, _wrote, 8), "an arrow turns to the question, and enter answers it", r)
+check(_until(r, lambda: _field(r, "and tell me when it is all done"), 6), "the message waits in the field", r)
+r.close()
+r = start(auto=False)                          # one after another: y, a digit with its enter, n
+r.send("BATCH " + json.dumps([["write_file", {"path": p, "content": "x"}] for p in ("a.txt", "b.txt", "c.txt")]) + "\r")
+for key, name in (("y", "a.txt"), ("1\r", "b.txt"), ("n", "c.txt")):
+    _until(r, lambda: _asked(r) and any(name in l for l in r.lines())); r.pump(0.7); r.send(key); _until(r, lambda: not _asked(r), 5)
+r.wait_for("Done. The directory", 20, fatal=False)
+check(_wrote("a.txt") and _wrote("b.txt") and not _wrote("c.txt"), "y, a digit and n still answer (%s)" % [n for n in ("a.txt", "b.txt", "c.txt") if _wrote(n)], r)
+r.close()
+r = start(auto=False)
+r.send("ASK me\r"); asks(r, "Which one?"); _slow(r, "blue, but later")
+check(_field(r, "blue, but later") and "chose" not in _users(), "a question of the model's leaves a message alone too", r)
+_until(r, lambda: any("Which one?" in l for l in r.lines()), 6); r.pump(0.7)
+r.send("\x1b[B"); r.pump(0.2); r.send("\x1b[B"); r.pump(0.2); r.send("\r")
+check(_until(r, lambda: "blue" in _users().split("which one?")[-1], 8), "and takes its answer by the arrows", r)
+r.close()
+fresh(auto=False); r = Run(args=["--no-color"]); r.wait_for("rust this directory", 10); r.send("y\r"); r.pump(1.0)
+r.send(_late + "\r"); r.wait_for("pick [1-", 20); r.pump(0.7); r.send("3 more files please\r"); r.pump(0.8)
+check(not _wrote(), "without color, a line that starts with a number is no pick", r)
+r.send("1\r"); check(_until(r, _wrote, 8) and _until(r, lambda: "[user] 3 more files please" in _users()), "a number is, and the line went on as a message", r)
+r.close()
+# the folder question a turn may open with: it granted file access to an early enter, and to esc
+fresh(auto=False); r = Run(); r.wait_for("Trust this directory", 10); r.pump(0.5)
+r.send("\x1b[200~yes, look at this\nand that\x1b[201~"); r.pump(0.6)
+check(not any("trusted." in l for l in r.lines()), "a paste at the first question grants nothing", r)
+r.send("n"); r.wait_for("\u25b6\u25b6", 10)
+check(_until(r, lambda: _field(r, "pasted #1"), 5), "and stands in the field after it", r)
+r.send("\x15read alpha.txt and fix it\r"); _until(r, lambda: any("needs file access" in l for l in r.lines())); r.send("\r"); r.pump(0.8)
+check(any("needs file access" in l for l in r.lines()) and not any("can read and edit" in l for l in r.all_lines()), "an enter that lands as it opens grants no file access", r)
+r.send("\x1b"); check(r.wait_for("staying read-only", 6, fatal=False), "and esc is no", r)
+r.close()
+
+# ---- 3k5. --yolo is for its own run. It was saved with the folder, so every hako started there
+# after it ran each tool unasked (12-24)
+fresh(auto=False)
+open(os.path.join(HOME, ".hakorc"), "w").write("ai_provider=mithraeum\nai_model=hako-sho\ntheme=mithraeum\nshow_splash=0\n")
+r = Run(args=["--yolo"]); r.wait_for("Trust this directory", 10); r.send("y\r"); r.wait_for("\u25b6\u25b6", 10)
+r.send("TOOL please\r")
+check(r.wait_for("Done. The directory", 20, fatal=False) and any("auto mode" in l for l in r.lines()), "--yolo runs a tool without asking", r)
+r.close()
+def _again():
+    r = Run(); r.wait_for("continue (resumed)", 10); r.pump(0.3); r.send("\r"); r.wait_for("\u25b6\u25b6", 10); r.pump(0.3)
+    return r
+r = _again()
+check(any("ask mode" in l for l in r.lines()), "the next run there asks again", r)
+r.send("TOOL please\r"); check(asks(r), "and does ask", r); r.send("\x1b"); settle(r); r.wait_for("worked for", 20, fatal=False)
+r.send(":auto on\r"); r.pump(0.5); r.close()
+r = _again()
+check(any("auto mode" in l for l in r.lines()), ":auto on, set by hand, is still remembered", r)
+r.close()
 
 # ---- 3k3. a model that says nothing after its tool ran has finished, not failed.
 os.environ["FAKE_QUIET_AFTER_TOOL"] = "1"
@@ -506,7 +621,8 @@ r.close()
 # behind (Terminal.app: one stale rule per few drag steps). pyte cannot show
 # the race, so pin the cure: a burst draws the bar ONCE, after it settles.
 r = start()
-r.send("hello there\r"); r.wait_for("Okay, here is", 30); settle(r); r.pump(0.5)
+# after the turn's end, and after the look at the chat's file 0.3 s later that draws the bar anew
+r.send("hello there\r"); r.wait_for("worked for", 30); r.pump(0.8)
 mark = len(r.raw)
 # hako draws once the window has been still for CL_RESIZE_SETTLE_MS (150): a gap
 # that long between two of ours (this side stalled under load) is a pause in the
@@ -521,6 +637,16 @@ r.pump(0.8)
 draws = len(re.findall(rb"\x1b\[2K  \x1b\[[0-9;]*m\xe2\x94\x80", r.raw[mark:])) // 2   # two rules per bar
 check(1 <= draws <= 1 + stops, f"a burst of 12 resizes redraws the bar once, after it settles (drew {draws}, pauses {stops})")
 check(len(rule_rows(r.all_lines())) == 2, "and the buffer holds exactly one bar")
+# the second of two resizes some 50 microseconds apart lands just before the wait, where it broke
+# nothing off, and the bar was drawn, taken down and drawn again: 4 of 10 such pairs (12-26)
+mark = len(r.raw); n = 8
+for i in range(8):
+    os.kill(r.pid, signal.SIGWINCH); t = time.perf_counter()
+    while time.perf_counter() - t < 0.00005: pass
+    os.kill(r.pid, signal.SIGWINCH); n += time.perf_counter() - t > 0.1; r.pump(0.4)
+r.pump(0.4)
+draws = len(re.findall(rb"\x1b\[2K  \x1b\[[0-9;]*m\xe2\x94\x80", r.raw[mark:])) // 2
+check(1 <= draws <= n, "a resize right behind another draws no second bar (8 pairs, %d draws)" % draws)
 r.send("still here"); r.pump(0.4)
 check(any("still here" in l for l in r.lines()), "typing after a drag lands in the field")
 r.close()
@@ -702,12 +828,61 @@ r.send("q"); r.pump(0.8)
 check(any("keep me please" in l for l in r.lines()), "the typed line survives opening and closing the transcript", r)
 r.send(" ok")
 check(r.wait_for("keep me please ok", 5, fatal=False), "and typing continues at its end", r)
+# ---- 3n2. a control key pressed as a reply ends. The terminal went back to its own mode
+# between two reads and ate it: macOS drops ^O, and a busy Mac lost it 29 times in 30
+# (12-23). \x1b[?2004l goes out on every way back, so none may show before the quit. And the
+# turn's end, landing on an open transcript or menu, closed it as an esc would: the same
+# signal is sent here by hand
+r.send("\x01\x0bTOOL please\r"); r.wait_for("Done. The directory", 30); settle(r)
+plain = lambda: r.raw.count(b"\x1b[?2004l")
+check(plain() == 0, "two turns, and the keys were hako's all along, never the terminal's (%d times)" % plain())
+opened = lambda: r.raw.rfind(b"\x1b[?1049h") > r.raw.rfind(b"\x1b[?1049l")
+r.send("\x0f"); r.pump(0.6); was = opened()
+for s in (signal.SIGUSR1, signal.SIGUSR2): os.kill(r.pid, s); r.pump(0.4)
+check(was and opened(), "the transcript stays open when the turn ends under it", r)
+r.send("q"); r.pump(0.6); r.send(":theme\r"); r.wait_for("Theme", 10); r.pump(0.4)
+for s in (signal.SIGUSR1, signal.SIGUSR2): os.kill(r.pid, s); r.pump(0.4)
+check(any("Theme" in l for l in r.lines()), "and so does a menu", r)
+r.send("\x1b"); r.pump(0.6)
+r.send(":q\r"); r.pump(1.0)
+check(plain() == 1, "the terminal has the keys back at the quit, and not before (%d times)" % plain())
 r.close()
+# what does need the terminal's own mode: a key typed hidden, the numbered menus without color
+r = start()
+r.send(":login custom\r"); r.wait_for("input hidden", 10); r.send("sk-FAKE-typed-here\r")
+check(r.wait_for("key saved", 10, fatal=False), "a key typed hidden is taken at its enter", r)
+check(not any("FAKE-typed" in l for l in r.all_lines()), "and shows nowhere", r)
+r.send("then this"); check(r.wait_for("> then this", 5, fatal=False), "and typing goes on after it", r)
+r.close()
+fresh(auto=False); r = Run(args=["--no-color"]); r.wait_for("rust this directory", 10); r.send("y\r")
+r.pump(1.0); r.send("TOOL please\r")
+check(asks(r, "pick [1-"), "without color an approval is a numbered list", r)
+r.send("1\r"); check(r.wait_for("Done. The directory", 20, fatal=False), "answered with a number and enter", r)
+r.close()
+
+# ---- 3n3. a message of several rows leaves nothing of the bar behind. Only a running turn's
+# field was counted in rows, so its top rule stayed at each send, at the turn's end and at a
+# question; and shift+tab, which changes the mode, threw the typed line away (12-25)
+_rules = lambda r: sum(l.count("\u2500") >= 20 and not any(c in l for c in "\u256d\u256e\u2570\u256f\u251c\u2524") for l in r.all_lines())
+_three = ("word " * 45).strip()
+os.environ["HAKO_FAKE_DELAY"] = "2"
+r = start()
+r.send(_three); r.pump(0.6)
+r.send("\x1b[Z"); r.pump(0.6)
+check(any("plan mode" in l for l in r.lines()) and any(l.startswith("> word word") for l in r.lines()), "shift+tab changes the mode and keeps the typed line", r)
+r.send("\x1b[Z"); r.pump(0.4); r.send("\x1b[Z"); r.pump(0.4); r.send("\r")
+r.pump(1.0); check(_rules(r) == 2, "a message of three rows, sent, leaves the bar's two rules (%d)" % _rules(r), r)
+r.send(_three); r.pump(0.6); r.send("\x1b[Z")
+check(_until(r, lambda: any("plan mode" in l for l in r.lines()) and any(l.startswith("> word word") for l in r.lines()), 3), "shift+tab does the same while a turn runs", r)
+r.wait_for("worked for", 20, fatal=False); settle(r); r.pump(0.5)
+check(_rules(r) == 2 and any(l.startswith("> word word") for l in r.lines()), "so does one half written as the turn ends (%d)" % _rules(r), r)
+r.close()
+os.environ["HAKO_FAKE_DELAY"] = "0"
 
 # ---- 3o. "always" is silent from then on — say so once, or ask mode looks broken.
 r = start(auto=False)
 r.send("TWOTOOLS\r")
-r.wait_for("Allow?", 20); r.pump(0.4)
+asks(r)
 r.send("\x1b[B"); r.pump(0.2); r.send("\x1b[B"); r.pump(0.2); r.send("\r")   # third choice: always read
 r.wait_for("Done. The directory", 20); settle(r)
 d = " ".join(r.all_lines())
@@ -752,6 +927,8 @@ def anth_home(port):
     open(os.path.join(HOME, ".hako", "state"), "w").write(
         "ai_provider=anthropic\nai_oauth_provider=anthropic\nai_api_key=fake-token\n"
         "ai_oauth_refresh=r\nai_oauth_expires_at=4102444800\n")
+def _sent(): return [q for q in (json.loads(l) for l in open(os.path.join(WORK, "anth.log")) if l.strip()) if "messages" in q]   # not a sign-in's renewal
+def _asks_of(word): return sum(word in json.dumps(q["messages"][-1:]) for q in _sent())
 APORT = 18911
 srv = subprocess.Popen([sys.executable, os.path.join(HERE, "fakeanthropic.py"), str(APORT),
                         os.path.join(WORK, "anth.log")])
@@ -766,14 +943,14 @@ while time.time() < end and not any("Done." in l for l in r.screen.display):
     r.pump(0.05)
     if any("Here is a longer" in l for l in r.screen.display) and not any("Done." in l for l in r.screen.display):
         live.append(1)
-settle(r)
+r.wait_for("worked for", 20, fatal=False); settle(r)      # the turn's line comes after its words, on a busy Mac a while after
 L = r.all_lines()
 check(bool(live), "a Claude answer streams in live, not all at once at the end")
 i = next((k for k, l in enumerate(L) if "Here is a longer" in l), None)
 check(i is not None and L[i + 1].startswith("\u2502"), "its wrapped continuation stays on the rail", r)
 check(any("\u00b7 one" in l for l in L), "markdown is rendered (list bullets)", r)
 check(any("worked for" in l and "\u219110 \u219320" in l for l in L), "the turn's line says what it used: one call, 10 in, 20 out", r)
-r.send("CLAUDETOOL\r"); r.wait_for("everything here", 20); settle(r)
+r.send("CLAUDETOOL\r"); r.wait_for("everything here", 20); r.wait_for("2 calls", 20, fatal=False); settle(r)
 L = r.all_lines()
 check(any("Let me check what is in the project" in l for l in L), "prose before a text-dialect tool call is shown", r)
 check(any("worked for" in l and "2 calls" in l and "\u219120 \u219340" in l for l in L), "a tool turn counts its two calls", r)
@@ -785,6 +962,12 @@ check("stop_sequences" in sent, "prose tool calls ask Claude to stop at </tool>"
 check("no project directory" not in sent and not any("no project directory" in l for l in L),
       "so an invented result never reaches the screen or the next request", r)
 check(any("list_dir" in l for l in L), "and the call still runs", r)
+# a command typed while a line is half written: its answer went between the line and the bar, where the next words
+# climbed onto it. The answer was gone, and the line so far stood there twice (12-26)
+r.send("CLAUDERESTS\r"); r.wait_for("A line that rests", 20); r.send(":skills\r"); r.wait_for("all of it.", 20, fatal=False)
+r.wait_for("no skills yet", 2, fatal=False); settle(r); r.pump(0.5); L = r.all_lines()
+check(sum("A line that rests" in l for l in L) == 1 and any("A line that rests and goes on to its end." in l for l in L), "a line half written when a command prints stands there once, whole", r)
+check(any("no skills yet" in l for l in L), "and the command's answer over it", r)
 def one_more_done(seen):                                     # "Done." is already on screen: wait for another
     end = time.time() + 20
     while time.time() < end and sum("Done." in l for l in r.all_lines()) <= seen: r.pump(0.05)
@@ -812,6 +995,12 @@ while time.time() < end and sum("everything here" in l for l in r.all_lines()) <
 settle(r)
 check(first, "the spinner shows what a call sends the moment it goes out, before any reply", r)
 check(second, "and from the second call on, the turn so far with the call on its way", r)
+seen = sum("Done." in l for l in r.all_lines())
+r.send("CLAUDEBUSY\r"); one_more_done(seen)
+check(sum("Done." in l for l in r.all_lines()) > seen and _asks_of("CLAUDEBUSY") == 2 and not any("Overloaded" in l for l in r.all_lines()),
+      "a busy server is asked once more, and the turn answers", r)
+r.send("CLAUDENOPE\r"); r.wait_for("claude-nope", 10, fatal=False); settle(r); r.pump(1.8)
+check(any("model: claude-nope" in l for l in r.all_lines()) and _asks_of("CLAUDENOPE") == 1, "a request it turns down is not sent twice (%d)" % _asks_of("CLAUDENOPE"), r)
 r.close()
 # a sign-in its server has ended: said once, with the reason, the dead token not tried again
 os.environ["HAKO_ANTHROPIC_TOKEN_URL"] = "http://127.0.0.1:%d/v1/oauth/token" % APORT
@@ -840,6 +1029,107 @@ pp = subprocess.run([HAKO, "--pipe"], input=b'{"type":"prompt","text":"CLAUDETOO
                     cwd=PROJ, env=dict(os.environ, HOME=HOME), timeout=30)
 check(b"Let me check what is in the project" in pp.stdout, "--pipe (the Rei pane) gets that prose too")
 srv.kill()
+
+# ---- 3q1. Claude with an API key, tools in the request's own field. In a trusted folder its
+# replies came whole, all at once at the end (12-24)
+def key_home(more=""):
+    fresh()
+    open(os.path.join(HOME, ".hakorc"), "w").write(
+        "ai_provider=anthropic\nai_model=claude-haiku-4-5\nai_endpoint=http://127.0.0.1:%d\nai_api_key=sk-FAKE-key\n"
+        "theme=mithraeum\nshow_splash=0\nai_auto_approve=1\n%s" % (APORT, more))
+    os.chmod(os.path.join(HOME, ".hakorc"), 0o600)
+_goes_on = lambda r: any("\u2026" in l and l.startswith("  ") and "worked for" not in l for l in r.lines())
+def _writes(r, words, call):
+    """While a call is being written after the words: are they up, and does the spinner go on?"""
+    count = lambda t: sum(t in l for l in r.all_lines())
+    said, ran = count(words), count(call); up = moved = False; end = time.time() + 20
+    while time.time() < end:
+        r.pump(0.03)
+        if count(call) > ran: break            # the next request's spinner is no proof
+        if count(words) > said: up = True; moved = moved or _goes_on(r)
+    return up, moved
+srv = subprocess.Popen([sys.executable, os.path.join(HERE, "fakeanthropic.py"), str(APORT), os.path.join(WORK, "anth.log")])
+atexit.register(srv.kill)
+time.sleep(0.5)
+key_home()
+r = Run(); r.wait_for("Trust this directory", 10); r.send("y\r"); r.wait_for("\u25b6\u25b6", 10)
+r.send("NATIVELOOK please\r")
+up, moved = _writes(r, "I look at the folder first", "list_dir(")
+check(up, "with an API key a reply's words come before it ends, in a trusted folder too", r)
+check(moved, "and while it writes a call after them, the spinner says it goes on", r)
+check(r.wait_for("everything here", 20, fatal=False), "the call runs and the next reply comes", r); r.wait_for("2 calls", 20, fatal=False); settle(r)
+last = _sent()[-1]; back = [m["content"] for m in last["messages"] if m["role"] == "assistant" and isinstance(m["content"], list)][-1:]
+kinds = [b["type"] for b in back[0]] if back else []
+check(last.get("stream") is True and kinds == ["thinking", "text", "tool_use"] and back[0][0]["signature"].startswith("FAKEsig+/=") and back[0][0]["thinking"] == 'they said "look"',
+      "the reply goes back as it came, the thought with its signature (%s)" % kinds)
+res = last["messages"][-1]["content"]
+check(back and back[0][-1]["input"] == {"path": "."} and res[0]["type"] == "tool_result" and res[0]["tool_use_id"] == back[0][-1]["id"] and "alpha.txt" in res[0]["content"],
+      "and the call's result with it")
+check(any("worked for" in l and "2 calls" in l and "\u219120 \u219340" in l for l in r.all_lines()), "both calls are counted", r)
+check(any("\u219120\u219340" in l for l in r.lines()), "and the bar counts what the cache held with the rest", r)
+# the newest models take a thought back only behind what they had it behind. The turn after one that
+# wrote a file, whose text hako takes out of the chat, was turned down, and every one from there on (12-26)
+def _turn(word):
+    """One turn that calls a tool, and the requests it took."""
+    over = lambda: sum("worked for" in l for l in r.all_lines())
+    n, was = len(_sent()), over(); r.send(word + "\r"); _until(r, lambda: over() > was); settle(r)
+    return _sent()[n:]
+_thoughts = lambda q: sum(b.get("type") == "thinking" for m in q["messages"] if isinstance(m["content"], list) for b in m["content"])
+q = _turn("NATIVEWRITE")
+check([_thoughts(x) for x in q] == [1, 2, 3] and os.path.getsize(os.path.join(PROJ, "long.py")) == 4080, "a file is written, each thought so far goes along (%s)" % [_thoughts(x) for x in q], r)
+q = _turn("NATIVELOOK again")
+check([_thoughts(x) for x in q] == [1, 2] and "(wrote 4080 bytes to long.py)" in json.dumps(q[0]), "the next turn goes through at the first asking, without the thoughts from the change on (%s)" % [_thoughts(x) for x in q], r)
+check(all(x.get("cache_control") == {"type": "ephemeral"} for x in _sent()), "every request asks for the chat so far to be kept, not to be paid for again")
+r.send("NATIVECUT\r"); r.wait_for("cut off", 10, fatal=False); settle(r)
+L = r.all_lines()
+check(any("Half an answer" in l for l in L) and any("the reply was cut off: Overloaded" in l for l in L), "a reply that breaks off keeps its words and says why", r)
+r.send("NATIVESTALL\r"); r.pump(1.2); n = len(r.all_lines()); r.send("\x03"); r.wait_for("(interrupted)", 6, fatal=False)
+check(any("(interrupted)" in l for l in r.lines()) and not any("Error" in l for l in r.all_lines()), "ctrl+c before the first word says interrupted, and blames nothing", r)
+settle(r); r.pump(2.0)
+# a busy server: with a key the turn ended there, with a sign-in it was asked once more (12-25)
+for word in ("CLAUDEBUSY", "NATIVEBUSY"):
+    seen, sore = (sum(t in l for l in r.all_lines()) for t in ("Done.", "Overloaded")); had = _asks_of(word)
+    r.send(word + "\r"); _until(r, lambda: sum("Done." in l for l in r.all_lines()) > seen); settle(r)
+    check(sum("Done." in l for l in r.all_lines()) > seen and _asks_of(word) == had + 2 and sum("Overloaded" in l for l in r.all_lines()) == sore,
+          "with a key a busy server is asked once more too" if word == "CLAUDEBUSY" else "and one that says so inside the stream", r)
+stops = sum("(interrupted)" in l for l in r.all_lines())
+r.send("CLAUDEDOWN\r"); _until(r, lambda: _asks_of("CLAUDEDOWN") == 1); r.pump(0.3); r.send("\x03")
+now = _until(r, lambda: sum("(interrupted)" in l for l in r.all_lines()) > stops, 0.8); r.pump(1.5)
+check(now and _asks_of("CLAUDEDOWN") == 1, "ctrl+c while it waits to ask again ends the turn there", r)
+settle(r)
+r.send(":toolmode prose\r"); r.pump(0.6); seen = sum("everything here" in l for l in r.all_lines())
+r.send("CLAUDELONGCALL\r"); up, moved = _writes(r, "Let me check", "list_dir(")
+check(up and moved, "tools as text, with a key: the words come, and the spinner goes on while the call is written", r)
+q = [x for x in _sent() if "CLAUDELONGCALL" in json.dumps(x["messages"][-1])]
+check([_thoughts(x) for x in q] == [2, 0], "the prompt and the tools changed with it: turned down once, then asked without the thoughts (%s)" % [_thoughts(x) for x in q], r)
+check(_until(r, lambda: sum("everything here" in l for l in r.all_lines()) > seen), "and it runs", r)
+settle(r); r.send(":toolmode native\r"); r.pump(0.6); r.close()
+def _once(prompt):
+    pp = subprocess.run([HAKO, "-p", prompt, "--output-format", "json"], capture_output=True, cwd=PROJ, env=dict(os.environ, HOME=HOME), timeout=30)
+    try: return pp.returncode, json.loads(pp.stdout.decode("utf-8", "replace").strip().split("\n")[-1])
+    except ValueError: return pp.returncode, {"raw": pp.stdout.decode("utf-8", "replace")[-300:]}
+rc, j = _once("NATIVECUT")
+check(rc == 1 and j.get("ok") is False and "cut off: Overloaded" in j.get("error", ""), "-p json calls a broken off reply a failure (%s %s)" % (rc, j))
+had = _asks_of("CLAUDEDOWN"); rc, j = _once("CLAUDEDOWN")
+check(rc == 1 and "Overloaded" in j.get("error", "") and _asks_of("CLAUDEDOWN") == had + 2, "one that stays busy is asked twice, and the run says why it failed (%s %s)" % (rc, j))
+had = _asks_of("NOKEEP"); rc, j = _once("NOKEEP"); q = _sent()[-1]
+check(rc == 0 and "Done." in j.get("response", "") and _asks_of("NOKEEP") == had + 2 and "cache_control" not in json.dumps(q), "a host that knows no cache_control is asked again without it (%s %s)" % (rc, j))
+rc, j = _once("NATIVELOOK")
+check(rc == 0 and j.get("usage") == {"input_tokens": 20, "output_tokens": 40}, "a json run says what all its calls used, not the last one alone (%s %s)" % (rc, j.get("usage")))
+key_home("ai_provider=openai\nai_model=some/model\nai_endpoint=http://127.0.0.1:%d/v1/chat/completions\n" % APORT)
+rc, j = _once("ROUTERBUSY")
+check(rc == 0 and "and the other half." in j.get("response", ""), "a router whose provider fell over is asked once more (%s %s)" % (rc, j))
+rc, j = _once("ROUTERCUT")
+check(rc == 1 and j.get("ok") is False and "cut off: Provider disconnected" in j.get("error", ""), "and half an answer of its is called one (%s %s)" % (rc, j))
+key_home("ai_stream=0\n")
+rc, j = _once("hello")
+check(rc == 0 and j.get("response") == "All of it at once." and "stream" not in _sent()[-1], "ai_stream=0 still asks for a whole reply (%s %s)" % (rc, j))
+srv.kill(); srv.wait()
+r = start()                                    # and the engine on this machine, the slowest writer of all
+r.send("QWENXML please\r"); up, moved = _writes(r, "I will write it.", "q.py")
+check(up and moved, "the local engine's words, then the spinner while it writes the file", r)
+check(r.wait_for("Done. The directory", 20, fatal=False), "and the turn goes on", r)
+r.close()
 
 # ---- 3q2. ChatGPT sign-in: the Responses stream rides the same prose path as
 # Claude's sign-in. That API has no stop sequences, so hako hangs up at </tool>.
@@ -925,6 +1215,9 @@ check(len(fc) == 2 and [i["call_id"] for i in fc] == [i["call_id"] for i in fo] 
       "each call and its answer go back as paired items, arguments intact")
 check(any(i.get("role") == "assistant" and i.get("content") == "Checking the folder." for i in inp),
       "with the words that came before the call")
+r.send("GPTLONG\r"); up, moved = _writes(r, "I will write it now.", "long.txt")
+check(up and moved, "and while it writes a long call after its words, the spinner says it goes on", r)
+check(r.wait_for("LONG DONE", 20, fatal=False), "and that call runs", r); settle(r)
 r.send("GPTLIMIT\r"); r.wait_for("usage limit", 20); settle(r)
 check(any("The usage limit has been reached (resets in 3h 12m)" in l for l in r.all_lines()), "a usage limit says when it resets", r)
 import glob as _g
@@ -938,6 +1231,54 @@ iv = [i for i, l in enumerate(L) if "gpt-fake-mini" in l]; ih = [i for i, l in e
 check(iv and ih and ih[-1] > iv[-1], "after the ones it lists", r)
 r.close()
 srv.kill()
+
+# ---- 3q3. GitHub's two sign-ins, by their real steps, among other providers: each pass goes to its
+# own provider and nowhere else, and is there after a switch and at the next start. 0.4.9 asked the
+# next provider for its models with GitHub's pass, and lost a Copilot sign-in at the first switch.
+# curl, the clipboard and the browser are stand-ins: nothing leaves this machine
+CLOG = os.path.join(WORK, "curl.log")
+STAND = {"pbcopy": "#!/bin/sh\ncat > /dev/null\n", "open": "#!/bin/sh\n", "xdg-open": "#!/bin/sh\n", "curl": "#!" + sys.executable + """
+import sys, json, re
+a = sys.argv[1:]; url = next((x for x in a if x.startswith("http")), "")
+head = " ".join(open(x[1:]).read() if a[i - 1] == "-H" and x.startswith("@") else x for i, x in enumerate(a))
+open(%r, "a").write(json.dumps([url, "".join(re.findall(r"Authorization: \\w+ (\\S+)", head))]) + "\\n")
+sse = lambda d, f: "data: " + json.dumps({"choices": [{"index": 0, "delta": d, "finish_reason": f}]}) + "\\n"
+print('{"device_code":"FAKE","user_code":"FAKE-CODE","verification_uri":"https://github.com/login/device","interval":1,"expires_in":60}'
+          if "/login/device/code" in url else
+      '{"access_token":"FAKE-GITHUB-PASS"}' if "/login/oauth/access_token" in url else
+      '{"token":"FAKE-COPILOT-PASS","expires_at":4102444800}' if "/copilot_internal/v2/token" in url else
+      sse({"content": "hello from " + url.split("/")[2]}, None) + sse({}, "stop") + "data: [DONE]\\n"
+          if "/chat/completions" in url else '{"data":[{"id":"openai/gpt-4.1"},{"id":"gpt-4.1"}]}' if "/models" in url else "{}")
+""" % CLOG}
+for n in STAND:
+    open(os.path.join(LOOKBIN, n), "w").write(STAND[n]); os.chmod(os.path.join(LOOKBIN, n), 0o755)
+fresh()
+open(os.path.join(HOME, ".hakorc"), "w").write("theme=mithraeum\nshow_splash=0\nupdate_check=0\n")
+open(os.path.join(HOME, ".hako", "state"), "w").write(     # as an old hako left it: the pass moves to its place
+    "ai_provider=openai\nai_endpoint=https://inference-api.nousresearch.com/v1\nai_model=gpt-4.1\nai_api_key=FAKE-NOUS-PASS\n")
+def went(host): return {p for u, p in map(json.loads, open(CLOG)) if u.split("/")[2] == host}
+def says(r, line, want):
+    n = sum(want in l for l in r.all_lines()); r.send(line + "\r")
+    ok = _until(r, lambda: sum(want in l for l in r.all_lines()) > n, 15); r.pump(0.5); return ok
+r = Run(); r.wait_for("Trust this directory", 10); r.send("y\r"); r.wait_for("▶▶", 10)
+check(says(r, ":login github-models", "OAuth: signed in") and says(r, "hello there", "hello from models.github.ai"),
+      "a GitHub Models sign-in, by its steps, and an answer from there", r)
+check(says(r, ":provider nous", "provider: nous") and says(r, "hello there", "hello from inference-api.nousresearch.com")
+      and went("inference-api.nousresearch.com") == {"FAKE-NOUS-PASS"},
+      "the next provider is asked with its own pass, never with GitHub's (%s)" % sorted(went("inference-api.nousresearch.com")), r)
+check(says(r, ":login copilot", "OAuth: signed in") and says(r, "hello there", "hello from api.githubcopilot.com"),
+      "a Copilot sign-in, and an answer from there", r)
+says(r, ":provider nous", "provider: nous")
+check(says(r, ":provider copilot", "provider: copilot") and says(r, "hello there", "hello from api.githubcopilot.com"),
+      "Copilot's sign-in is still there after a switch and back", r)
+r.send(":q\r"); r.pump(1.0); r.close()
+r = Run(); r.wait_for("continue (resumed)", 10); r.pump(0.5); r.send("\r"); r.wait_for("▶▶", 10); r.pump(0.5)
+check(says(r, "hello there", "hello from api.githubcopilot.com") and went("api.githubcopilot.com") == {"FAKE-COPILOT-PASS"},
+      "and at the next start", r)
+check(went("inference-api.nousresearch.com") == {"FAKE-NOUS-PASS"} and went("models.github.ai") == {"FAKE-GITHUB-PASS"},
+      "through all of it each provider saw its own pass and no other")
+r.close()
+for n in STAND: os.remove(os.path.join(LOOKBIN, n))      # the sections after this one need the real curl
 
 # ---- 3r. -p --output-format json names an engine failure. It reported a bare
 # "empty response" and threw away the engine's own words and its exit status.
@@ -1018,6 +1359,10 @@ tok = next((m.group(1) for l in r.all_lines() for m in [_re.search(r"\?t=([a-z0-
 check(len(tok) == 24, ":help remote gives this computer's address, with a fresh token", r)
 r.pump(0.6)
 check(any("remote" in l and "▶▶" in l for l in r.lines()), "the bar says remote", r)
+_said = lambda: " ".join(l.strip() for l in r.all_lines())
+check(":mode auto, here or from the phone" in _said() and "cannot turn on" not in _said(), "12-23: and help says how auto comes on, it said a phone cannot", r)
+r.send(":auto on\r"); r.pump(0.6)
+check("for when remote is off" in _said() and "runs tools without prompting" not in _said(), ":auto here does not claim tools run now: each still asks", r)
 U = f"http://127.0.0.1:{RP}"
 H = {"Cookie": "hako_token=" + tok}
 def http(path, data=None):
@@ -1066,18 +1411,27 @@ check(not any("auto mode: tools run" in l for l in r.all_lines()), "nor claims a
 check("true" in http("/api/approve", "y"), "the device answers it")
 r.pump(1.5); settle(r)
 check(any('"type":"tool_end"' in e for e in ev), "the terminal popup closed and the tool ran", r)
+# 12-23: a device's stop at an approval did nothing here, the turn and its question stayed
+_tr = lambda: sum('"type":"tool_request"' in e for e in ev)
+n0 = _tr(); http("/api/prompt", "TOOL stop this")
+for _ in range(100):
+    if _tr() > n0: break
+    r.pump(0.1)
+r.pump(0.4); http("/api/stop", "")
+check(r.wait_for("(interrupted)", 6, fatal=False) and not any("enter select" in l for l in r.lines()), "a device's stop at an approval closes it and ends the turn", r)
 n0 = sum("only the desktop terminal" in e for e in ev)
 _nd = lambda: sum('"type":"done"' in e for e in ev)
 d0 = _nd()
 http("/api/slash", ":auto on"); r.pump(0.6)
-check(sum("only the desktop terminal" in e for e in ev) > n0, "a device cannot turn on auto")
+check(sum("only the desktop terminal" in e for e in ev) > n0, "a device cannot turn on the terminal's auto")
+check(any("only the desktop terminal" in e and ":mode auto" in e for e in ev), "and is told what it can do")
 check(_nd() > d0, "11-05: and the refusal ends with a done, so the device stops saying thinking")
 d0 = _nd()
 http("/api/slash", ":model"); r.pump(0.6)
 check(any("menus open at the desktop" in e for e in ev), "a device's bare menu is refused, not opened on the desktop")
 check(_nd() > d0, "11-05: that refusal ends with a done too")
 check(not any("Model" in l and "esc" in l for l in r.lines()), "and no picker opened in the terminal", r)
-r.send("TOOL desk\r"); r.wait_for("llow", 10); r.send("\r"); r.pump(1.2); settle(r)
+r.send("TOOL desk\r"); asks(r); r.send("\r"); r.pump(1.2); settle(r)
 check(any('"type":"tool_decision"' in e and '"answer":"y"' in e for e in ev), "a terminal answer settles the device's box")
 http("/api/prompt", "ASK me")
 r.wait_for("hich one", 10); r.pump(0.6)
@@ -1264,6 +1618,8 @@ r.send("\r"); r.pump(0.8)
 rc = open(os.path.join(HOME, ".hakorc")).read()
 check("theme=mithraeum" not in rc and rc.count("theme=") == 1 and "show_splash=0" in rc,
       "a pick rewrites theme= in ~/.hakorc in place", r)
+r.send("hello there\r")                 # the resize kept the lock every reply is printed under (12-23)
+check(r.wait_for("Okay, here is", 15, fatal=False), "and a reply comes after a menu that was resized", r)
 r.close()
 
 print("§bar the chat name chip, and a newer release")
@@ -1305,18 +1661,18 @@ MLOG = os.path.join(WORK, "mcp.log")
 json.dump({"mcpServers": {"demo": {"command": sys.executable, "args": [os.path.join(HERE, "fakemcp.py")], "env": {"FAKE_MCP_LOG": MLOG}}}},
           open(os.path.join(HOME, ".hako", "mcp.json"), "w"))
 r = Run(); r.wait_for("Trust this directory", 10); r.send("y\r"); r.wait_for("▶▶", 10)
-r.send('MCP mcp__demo__echo {"text": "hi there"}\r'); r.wait_for("allow once", 15); r.pump(0.3)
+r.send('MCP mcp__demo__echo {"text": "hi there"}\r'); asks(r)
 check(any("● mcp__demo__echo" in l and '"hi there"' in l for l in r.lines()) and any("always run this tool" in l for l in r.lines()),
       "the question names the tool and shows what it is given (it said nothing but \".\", and offered always reading)", r)
 r.send("\r"); r.wait_for("worked for", 20); settle(r)
 check(any("hi there" in l and "text" not in l for l in r.lines()), "and its answer is in the chat", r)
-r.send('MCP mcp__demo__slow {"seconds": 15}\r'); r.wait_for("allow once", 15); r.send("\r"); r.pump(1.2)
+r.send('MCP mcp__demo__slow {"seconds": 15}\r'); asks(r); r.send("\r"); r.pump(1.2)
 r.send(":mcp reload\r"); r.pump(0.8)
 check(any("once it ends" in l for l in r.lines()), ":mcp reload waits for the turn that is using the servers", r)
 _t0 = time.time(); r.send("\x03"); _in = r.wait_for("interrupted", 20, fatal=False)
 check(_in and time.time() - _t0 < 3, "^C ends the call at once (%.1fs of the 15)" % (time.time() - _t0), r)
 settle(r); r.pump(0.5)
-r.send('MCP mcp__demo__echo {"text": "still up"}\r'); r.wait_for("allow once", 15, fatal=False); r.send("\r"); r.pump(2.5); settle(r)
+r.send('MCP mcp__demo__echo {"text": "still up"}\r'); asks(r); r.send("\r"); r.pump(2.5); settle(r)
 check(any("still up" in l and "text" not in l for l in r.lines()), "and not the server, which answers the next one (^C reached it too, and it was gone until :mcp reload)", r)
 r.close()
 
@@ -1340,7 +1696,7 @@ check("\x1b]52;c;aGFja2Vk" in open(FAKE_LOG).read(), "and the model gets the fil
 check(any("run_shell(cat trap.txt; printf '\\033[31mred" in l for l in r.lines()), "the call reads as it ran, not as its JSON", r)
 r.close()
 r = start(auto=False)
-r.send('CALLS [["run_shell", {"cmd": "echo \\"one\\" \\u001b[2K\\necho two"}]]\r'); r.wait_for("allow once", 15); r.pump(0.3)
+r.send('CALLS [["run_shell", {"cmd": "echo \\"one\\" \\u001b[2K\\necho two"}]]\r'); asks(r)
 _l = [l.strip() for l in r.lines()]
 check('\u25cf run_shell  echo "one" ^[[2K' in _l and "echo two" in _l, "a command is asked about line by line, and a hidden byte shows (^[)", r)
 r.send("\x1b"); r.pump(1.0); r.close()
@@ -1362,6 +1718,7 @@ fresh()
 r = Run(); r.wait_for("Trust this directory", 10); r.send("y\r"); r.wait_for("▶▶", 10); r.pump(0.4)
 check(not any("ctx " in l for l in r.lines()), "no meter before the first message", r)
 r.send("hello there\r"); r.wait_for("What next?", 20); settle(r)
+r.wait_for("%", 5, fatal=False)                              # a look can fall into the middle of a drawing
 bar = [l for l in r.lines() if "▶▶" in l]
 check(bar and re.search(r"ctx \d+%", bar[-1]), "after a turn the bar shows ctx N%", r)
 r.close()
@@ -1549,7 +1906,7 @@ def state_sid():
 r = start(auto=False)
 r.send("hello\r"); r.wait_for("What next?", 20); settle(r)
 sid = state_sid()
-r.send("DELEGATE please\r"); r.wait_for("Allow?", 20); r.pump(0.4); r.send("\r")
+r.send("DELEGATE please\r"); asks(r); r.send("\r")
 r.wait_for("Done. The directory", 40); settle(r)
 logs = sess_rows()
 check(any("subagent sho-sub (mithraeum hako-sho, read only" in l and "Okay, here is the list" in l for l in r.all_lines() + logs),
@@ -1557,7 +1914,7 @@ check(any("subagent sho-sub (mithraeum hako-sho, read only" in l and "Okay, here
 check(any('"by":"sho-sub"' in x and "SUBTASK what files are here" in x for x in logs) and state_sid() == sid
       and not any('"by":"sho-sub"' in x and '"content":"hello"' in x for x in logs),
       "the subagent has a chat of its own, named for this hako, and leaves the folder's state alone")
-r.send("DELEGATE NAMED please\r"); r.wait_for("Allow?", 20); r.pump(0.4); r.send("\r")
+r.send("DELEGATE NAMED please\r"); asks(r); r.send("\r")
 r.wait_for("Done. The directory", 40); settle(r)
 check(any("sho2 is not a model of this provider" in x and "Okay, here is the list" in x for x in sess_rows()),
       "a hako's name given as the model runs the subagent on this model")
@@ -1567,15 +1924,15 @@ def state_model():
             m = re.search(r"ai_model=(\S+)", open(os.path.join(dp, "state")).read())
             if m and m.group(1) != "hako-sho": return m.group(1)
     return "hako-sho"
-r.send("DELEGATE PICKED please\r"); r.wait_for("Allow?", 20); r.pump(0.4); r.send("\r")
+r.send("DELEGATE PICKED please\r"); asks(r); r.send("\r")
 r.wait_for("Done. The directory", 40); settle(r)
 check(any("subagent sho-sub (mithraeum hako-koi" in x for x in sess_rows()) and state_model() == "hako-sho",
       "a subagent on another model leaves the saved model alone (%s)" % state_model())
-r.send("DELEGATE WRITE please\r"); r.wait_for("Allow?", 20); r.pump(0.4); r.send("\r")
+r.send("DELEGATE WRITE please\r"); asks(r); r.send("\r")
 r.wait_for("Done. The directory", 40); settle(r)
 check(not os.path.exists(os.path.join(PROJ, "sub.txt")) and any("plan mode is on" in x for x in sess_rows()),
       "outside auto mode the subagent changes nothing (it reads only)")
-r.send("DELEGATE TWICE please\r"); r.wait_for("Allow?", 20); r.pump(0.4); r.send("\r")
+r.send("DELEGATE TWICE please\r"); asks(r); r.send("\r")
 r.wait_for("Done. The directory", 40); settle(r)
 check(any("cannot start another one" in x for x in sess_rows()), "a subagent cannot start another one")
 r.close()

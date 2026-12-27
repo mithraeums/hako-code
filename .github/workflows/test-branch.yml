@@ -1,0 +1,43 @@
+name: test a release branch
+
+# What the Mac this is written on cannot show: the unit tests on a real Mac of the
+# other kind, and commands, a stop and keys on a real Windows. On the branch a release
+# comes from, before it is merged and tagged. GitHub cancels a job no Mac has taken in
+# 15 minutes and counts it as failed, on the run and on the commit, continue-on-error or
+# not: as part of the release, and on its commit, it marked v0.4.9 as broken with all of it out.
+on:
+  push:
+    branches: ["release-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    name: test (macos)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: make test
+
+  windows:
+    name: test (windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc
+      - name: Build the test
+        shell: msys2 {0}
+        run: gcc -O1 -Wall -Wextra -Dmain=hako_cli_main -I. tools/win-test.c -o win-test.exe -static -lws2_32 -lpthread
+      # from PowerShell, as hako is started there; it has Git's sh, and the test takes it away for its second half
+      - name: Test
+        shell: pwsh
+        run: .\win-test.exe
