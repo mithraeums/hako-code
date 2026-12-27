@@ -1,8 +1,8 @@
 name: test a release branch
 
 # What the Mac this is written on cannot show: the unit tests on a real Mac of the
-# other kind, and commands, a stop and keys on a real Windows. On the branch a release
-# comes from, before it is merged and tagged. GitHub cancels a job no Mac has taken in
+# other kind and on Linux, and commands, a stop and keys on a real Windows. On the branch
+# a release comes from, before it is merged and tagged. GitHub cancels a job no Mac has taken in
 # 15 minutes and counts it as failed, on the run and on the commit, continue-on-error or
 # not: as part of the release, and on its commit, it marked v0.4.9 as broken with all of it out.
 on:
@@ -13,6 +13,28 @@ permissions:
   contents: read
 
 jobs:
+  # The release runs these too, but only after the tag: v0.4.10 fell there, on ARM alone.
+  # Five rounds of the unit tests: what falls on one machine and not on another is mostly timing.
+  linux:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        shell: bash                    # with pipefail, so a make that fails is a step that fails
+        run: |
+          make test TMP=/tmp 2>&1 | tee test.log
+          for i in 2 3 4 5; do /tmp/hako_tests 2>&1 | tee -a test.log; done
+          make test-serve 2>&1 | tee -a test.log
+      - name: What failed, for all to read    # the log itself opens only for who is signed in
+        if: failure()
+        run: grep -a FAIL test.log | head -10 | sed 's/^ */::error::/' || true
+
   mac:
     name: test (macos)
     runs-on: macos-latest

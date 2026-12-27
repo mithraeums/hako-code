@@ -57,9 +57,13 @@ jobs:
       # replaces it (the flag stamp in the Makefile forces the rebuild).
       - name: Test (linux)
         if: matrix.platform == 'linux'
+        shell: bash                    # with pipefail, so a make that fails is a step that fails
         run: |
-          make test
-          make test-serve
+          make test 2>&1 | tee test.log
+          make test-serve 2>&1 | tee -a test.log
+      - name: What failed, for all to read    # the log itself opens only for who is signed in
+        if: failure() && matrix.platform == 'linux'
+        run: grep -a FAIL test.log | head -10 | sed 's/^ */::error::/' || true
 
       - name: Build (linux)
         if: matrix.platform == 'linux'
