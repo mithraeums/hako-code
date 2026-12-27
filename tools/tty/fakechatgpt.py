@@ -9,6 +9,7 @@ Replies are chosen from the last input item:
   "GPTFN"     -> the API's own function calls, as GPT makes them: a line saying what
                  it does next, then the call (list_dir, then read_file fn.txt), then
                  "FN DONE <what it read>"; the old text-only hako stopped after the line
+  "GPTLONG"   -> words, then a call whose arguments take a second and a half to come
   anything else -> a short answer, streamed in 3-character deltas
 GET /models answers with a codex-shaped catalog ("slug" keys). Each request is
 appended to LOGFILE as one JSON line: path, the headers hako sent, and the body."""
@@ -61,6 +62,10 @@ def fn_scene(items):
 
 def reply_for(body):
     items = body.get("input", [])
+    said = [text_of(i) for i in items if i.get("role") == "user"]
+    if said and "GPTLONG" in said[-1]:
+        if items[-1].get("type") == "function_call_output": return "LONG DONE"
+        return {"text": "I will write it now.", "calls": [("write_file", {"path": "long.txt", "content": "x" * 350})], "pace": 0.02}
     if any(it.get("role") == "user" and "GPTFN" in text_of(it) for it in items):
         return fn_scene(items)
     last = items[-1] if items else {}
@@ -151,6 +156,7 @@ class H(BaseHTTPRequestHandler):
                 for piece in chunks(a, 5):
                     ev({"type": "response.function_call_arguments.delta", "item_id": "fc_%d" % k,
                         "output_index": k + 1, "delta": piece})
+                    if rep.get("pace"): time.sleep(rep["pace"])
                 # arguments before name, as the API orders them
                 ev({"type": "response.output_item.done", "output_index": k + 1,
                     "item": {"id": "fc_%d" % k, "type": "function_call", "status": "completed",

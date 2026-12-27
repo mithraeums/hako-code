@@ -39,5 +39,14 @@ if [ -f ../hako-edit/tools/themes.py ] && [ -f ../hako-edit/hake.c ]; then
 	cmp -s hako.c "$tmp/hako-code/hako.c" || say "the theme check wrote hako.c"
 fi
 
+# a release does not hang on GitHub having a Mac free. One that had none for 15
+# minutes ended as failed with all of it published (v0.4.9), and the cross sits on
+# the commit, so a file of its own is not enough: it may not run on a tag or main
+for f in .github/workflows/*.yml; do
+	grep -qsE '(runs-on|os): *macos' "$f" || continue
+	on=$(awk '/^on:/ { on = 1; next } /^[^ #]/ { on = 0 } on && NF' "$f" | tr -d ' \n')
+	[ "$on" = 'push:branches:["release-v*"]' ] || say "$f waits for a Mac on more than a release's branch: $on"
+done
+
 [ $fail = 0 ] || exit 1
 echo "apart: hako --serve carries hako-studio $tag; neighbors' changes wait to be taken"

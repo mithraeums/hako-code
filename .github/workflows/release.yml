@@ -199,17 +199,6 @@ jobs:
             hako-code-macos-universal.sha256
           if-no-files-found: error
 
-  # the unit tests on a real Mac when GitHub has one; the release does not wait for it
-  test-macos:
-    name: test (macos, when a runner is free)
-    runs-on: macos-latest
-    continue-on-error: true
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Test
-        run: make test
-
   release:
     name: publish release
     needs: [build, build-macos, build-freebsd]

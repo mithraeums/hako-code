@@ -186,6 +186,33 @@ def main():
         send({"type": "stop"})
         pump(lambda e: e.get("type") == "done", 25)
         check(time.time() - t_stop < 4, "%s (%.1fs)" % (what, time.time() - t_stop))
+    # 12-23: what was left of the reply ran on after a stop, a file written after it; and a
+    # question that was waiting went on waiting
+    late = lambda: [f for f in ("late.txt", "later") if os.path.exists(os.path.join(PROJ, f))]
+    batch = "BATCH " + json.dumps([["run_shell", {"cmd": "sleep 9"}], ["write_file", {"path": "late.txt", "content": "x"}], ["run_shell", {"cmd": "touch later"}]])
+    took = []                                # it waited out the rest of a second of silence
+    for i in range(4):
+        send({"type": "slash", "cmd": ":auto on"}); pump(lambda e: e.get("type") == "done", 5)
+        send({"type": "prompt", "text": batch}); pump(lambda e: e.get("type") == "tool_start", 15)
+        time.sleep(0.25 * (i + 1)); t_stop = time.time()
+        send({"type": "stop"}); pump(lambda e: e.get("type") == "done", 6); took.append(time.time() - t_stop)
+    check(sorted(took)[-2] < 0.45, "a stop ends a command that prints nothing at once (%s s)" % ", ".join("%.2f" % x for x in took))
+    for mode, text, until, what in (("on", batch, "tool_start", "a stop ends the reply's other calls with the running one"),
+                                    ("off", batch, "tool_request", "at an approval it ends the question and asks no other"),
+                                    ("off", "ASK me", "choice_request", "and it ends a question of the model's")):
+        send({"type": "slash", "cmd": ":auto " + mode}); pump(lambda e: e.get("type") == "done", 5)
+        send({"type": "prompt", "text": text}); pump(lambda e: e.get("type") == until, 15)
+        time.sleep(0.4); n, t_stop = len(seen), time.time()
+        send({"type": "stop"}); over = pump(lambda e: e.get("type") == "done", 6)
+        more = [e["type"] for e in seen[n:] if e.get("type", "").endswith("_request")]
+        check(over is not None and not more and not late(), "%s (%.1fs%s)" % (what, time.time() - t_stop, "".join(", " + x for x in more + late())))
+    # a front end that says no to what it showed as it stops: nobody waits for that any more
+    ask = lambda e: e.get("type") == "tool_request"
+    send({"type": "prompt", "text": "TOOL please"}); first = pump(ask, 15) or {}
+    send({"type": "stop"}); send({"type": "approve", "id": first.get("id"), "answer": "n"}); pump(lambda e: e.get("type") == "done", 6)
+    send({"type": "prompt", "text": "TOOL again"}); q = pump(ask, 15); n = len(seen); pump(lambda e: False, 0.6)
+    check(q is not None and len(seen) == n, "a no that came with the stop is not the next question's answer")
+    if q: send({"type": "approve", "id": q["id"], "answer": "y"}); pump(lambda e: e.get("type") == "done", 15)
     send({"type": "prompt", "text": "AFTER the stop"})
     back = pump(lambda e: e.get("type") == "message" and e.get("role") == "ai", 15)
     check(said("AFTER the stop") and back is not None, "and the next prompt is answered")
@@ -205,6 +232,52 @@ def main():
         send({"type": "choice", "id": cr["id"], "answer": "1"})
         settled = pump(lambda e: e.get("type") in ("done", "message", "system"), 20)
         check(settled is not None, "answering a choice_request resolves the command")
+
+    # 12-25, the phone: a local model wrote a file, then the same file again until the turn was
+    # stopped for repeating, minutes each time; and a file that ran past the window was asked for
+    # once more with the cut half still in the chat, then the turn ended without a word
+    def writes(text):
+        n0 = len(seen)
+        send({"type": "prompt", "text": text})
+        end = time.time() + 20
+        while time.time() < end:
+            q = pump(lambda e: e.get("type") in ("tool_request", "done"), 15)
+            if not q or q["type"] == "done": break
+            send({"type": "approve", "id": q["id"], "answer": "y"})
+        ev = seen[n0:]
+        return [e.get("display", "") for e in ev if e.get("type") == "tool_end"], " ".join(e.get("text", "") for e in ev if e.get("type") == "message" and e.get("role") != "user")
+    ends, words = writes("AGAIN please")
+    check(len(ends) == 2 and ends[0].startswith("wrote") and "no change" in ends[1] and "stopped" not in words,
+          "a file written twice over is written once, and the turn ends well (%r, %r)" % (ends, words[-90:]))
+    ends, words = writes("add sunscreen to the list NOACT")
+    check(len(ends) == 1 and "acted.txt" in ends[0], "\"Done.\" with nothing done is not the end of it (%r)" % ends)
+    open(os.path.join(PROJ, "kept.txt"), "w").write("milk\neggs\n")
+    ends, words = writes("OVERWRITE the list")
+    kept = open(os.path.join(PROJ, "kept.txt")).read()
+    check("milk" in kept and "sunscreen" in kept and len(ends) == 2 and "already exists" in ends[0],
+          "a file it never opened is not written over: it is shown what is in it first (%r, %r)" % (kept, ends))
+    open(os.path.join(PROJ, "list.txt"), "w").write("milk\neggs"); open(os.path.join(PROJ, "p.html"), "w").write("<body>\n<p>hi</p>\n</body>\n</html>\n")
+    writes("ADDTO list.txt"); writes("ADDTO p.html")
+    got = [open(os.path.join(PROJ, f)).read() for f in ("list.txt", "p.html")]
+    check(got == ["milk\neggs\nsunscreen\n", "<body>\n<p>hi</p>\nsunscreen\n</body>\n</html>\n"], "an edit with nothing to replace adds to the file, inside a web page's body (%r)" % got)
+    ends, words = writes("LOOKAGAIN please")
+    check(ends and ends[0].startswith("wrote") and "The change is saved." in words and "stopped" not in words, "looking again and again after a file is saved is not called stopped (%r, %r)" % (ends, words[-90:]))
+    # 12-25, the phone, twice in one chat: "can you list the files here" ran list_dir, then "stopped",
+    # and the user never got the list in words
+    open(os.path.join(PROJ, "seen.txt"), "w").write("call the plumber\n")
+    for ask in ("can you list the files here", "try again"):
+        ends, words = writes(ask)
+        check(len(ends) == 1 and "seen.txt" in words and "list.txt" in words and "Done" not in words, "%s: the list is the answer, at once (%r)" % (ask, words[-90:]))
+    ends, words = writes("LOOKDONE what does it say")
+    check(len(ends) == 1 and "call the plumber" in words and "done" not in words, "a look that ends in \"done\" is shown (%r)" % words[-90:])
+    ends, words = writes("LOOKTWICE what is there")
+    check("seen.txt" in words and "stopped" not in words, "asking for the same list again and again ends in the list (%r)" % words[-90:])
+    ends, words = writes("CUTOFF once")
+    last = open(flog).read().split("---\n")[-3]      # the ask after the cut one
+    check(len(ends) == 1 and ends[0].startswith("wrote") and "under " in last and "a line of the file" not in last,
+          "a file cut off is asked for again, shorter, the cut half out of the chat (%r)" % ends)
+    ends, words = writes("CUTOFF twice")
+    check(not ends and "not written" in words, "cut off twice, the turn says that nothing was written (%r)" % words[-120:])
 
     # 6. a pasted key (:login in the pane): hako asks with input_request and takes the
     # answer. It printed a raw prompt onto the wire and took the next JSON line as the key

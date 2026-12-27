@@ -143,10 +143,28 @@ static void diff_tests(void) {
 	if (chdir("/tmp") == 0) { snprintf(cmd, sizeof(cmd), "rm -rf %s", root); if (system(cmd)) {} }
 }
 
+/* WCAG's contrast of two colors, 1 to 21, worked out apart from hako's own */
+static double th_contrast(unsigned a, unsigned b) {
+	double l[2];
+	for (int j = 0; j < 2; j++) {
+		unsigned c = j ? b : a;
+		double v[3];
+		for (int i = 0; i < 3; i++) { double x = (c >> (16 - 8 * i) & 255) / 255.0; v[i] = x * (x * (x * 0.305306011 + 0.682171111) + 0.012522878); }
+		l[j] = 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2] + 0.05;
+	}
+	return l[0] > l[1] ? l[0] / l[1] : l[1] / l[0];
+}
 static void *shell_ctrl_c(void *a) { (void)a; usleep(400000); E.interrupt = 1; return NULL; }
 
 /* --- shell timeout: the cap has to be real on every platform, not only where
    coreutils `timeout` happens to exist --- */
+#ifndef _WIN32
+static void *shell_as_a_turn(void *a) {
+	(void)a;
+	hkBlockWinch();
+	return hkRunShellCapture("sh -c 'trap \"echo got it; exit 0\" USR1; kill -USR1 $$; sleep 2; echo never came'; (yes; echo \"ended $?\" >&2) | head -1", 4096, 10);
+}
+#endif
 static void shell_tests(void) {
 	long t0 = hk_time_ms();
 	char *r = hkRunShellCapture("echo alive", 4096, 5);
@@ -196,6 +214,20 @@ static void shell_tests(void) {
 	ckstr(r, "stopped: the user pressed ctrl-c", "ctrl-c stops a running command, and says so");
 	ck(dt < 5000, "at once, not at its deadline");
 	free(r);
+
+	/* a command has its signals as a shell would give them, whichever thread starts it */
+	{
+		pthread_t th;
+		void *got = NULL;
+		void (*was)(int) = signal(SIGPIPE, SIG_IGN);      /* as hako runs */
+		pthread_create(&th, NULL, shell_as_a_turn, NULL);
+		pthread_join(th, &got);
+		signal(SIGPIPE, was);
+		ckstr(got, "got it", "a command hears a signal sent to it: a turn's thread holds some back");
+		cknot(got, "never came", "and at once");
+		ckstr(got, "ended 141", "a program whose reader is gone ends without a word, as in a shell");
+		free(got);
+	}
 
 	/* the ceiling holds even when the model asks for more */
 	r = hkRunShellCapture("echo capped", 4096, 99999);
@@ -328,6 +360,21 @@ static void pipe_tests(void) {
 	ckstr(turn, "\"id\":\"call_2\"", "a call with no id gets one");
 	ck(fd.message_count == 4 && strstr(fd.messages[3].content, "\"tool_call_id\":\"call_2\""), "and its result answers that id");
 	ck(fd.message_count == 4 && strstr(fd.messages[2].content, "BETA"), "the call with broken arguments still ran (read what it could)");
+	/* 12-23: stopped, what is left of a reply does not run; each call still gets its answer,
+	   since a chat with one missing is refused */
+	int had = fd.message_count;
+	E.ai_auto_approve = 1;
+	E.interrupt = 1;
+	ran = hkFnToolExecAll(&fd,
+		"{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":["
+		"{\"id\":\"s1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"late.txt\\\",\\\"content\\\":\\\"x\\\"}\"}},"
+		"{\"id\":\"s2\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"f.txt\\\"}\"}}"
+		"]}}]}");
+	E.interrupt = 0;
+	E.ai_auto_approve = was_auto;
+	ck(access("late.txt", F_OK) != 0, "after a stop a call left in the reply writes nothing");
+	ck(ran == 2 && fd.message_count == had + 3, "and both calls are answered");
+	for (int i = had + 1; i < fd.message_count; i++) ckstr(fd.messages[i].content, "not run: the user stopped", "each with what became of it");
 	E.ai_provider_type = AI_PROVIDER_OPENAI;
 	char *wire = aiBuildMessagesJson(&fd, 0, 0);
 	ck(wire && hkJsonSkip(wire, 0) && !*hkJsonSkip(wire, 0), "the request built from them is valid JSON");
@@ -527,6 +574,97 @@ static void sse_tests(void) {
 	ckstr(body, "read_file", "first parallel call kept");
 	ckstr(body, "list_dir",  "second parallel call kept");
 	free(body); hkSseFree(&a);
+
+	/* Anthropic's events with its own tools: put back as the body a whole reply has. The content
+	   array goes back to the server with the next request, a thought with its signature (12-24) */
+	memset(&a, 0, sizeof(a));
+	a.anthropic = 1;
+	const char *events[] = {
+		"event: message_start",
+		"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":120,\"cache_creation_input_tokens\":7,\"cache_read_input_tokens\":4000,\"output_tokens\":2}}}",
+		"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}",
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"they said \\\"go\\\", \"}}",
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"so go\"}}",
+		"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"FAKEsig+/=\"}}",
+		"data: {\"type\":\"content_block_stop\",\"index\":0}",
+		"data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"FAKEhidden\"}}",
+		"data: {\"type\":\"content_block_stop\",\"index\":1}",
+		"data: {\"type\": \"ping\"}",
+		"data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+		"data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"\\n\"}}",
+		"data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"I look in C:\\\\te\"}}",
+		"data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"mp.\"}}",
+		"data: {\"type\":\"content_block_stop\",\"index\":2}",
+		"data: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{}}}",
+		"data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}",
+		"data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"pa\"}}",
+		"data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"th\\\": \\\"a \\\\\\\"b\\\\\\\".txt\\\"}\"}}",
+		"data: {\"type\":\"content_block_stop\",\"index\":3}",
+		"data: {\"type\":\"content_block_start\",\"index\":4,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"todo\",\"input\":{}}}",
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":89}}",
+		"data: {\"type\":\"message_stop\"}",
+		NULL
+	};
+	seen = NULL; sl = sc = 0;
+	int writing = 0;
+	for (int i = 0; events[i]; i++) {
+		char *c = hkSseFeed(&a, events[i]);
+		if (c) { hkSbAdd(&seen, &sl, &sc, c, strlen(c)); free(c); }
+		if (a.block == 'c') writing++;
+	}
+	ck(seen && !strcmp(seen, "I look in C:\\temp."), "claude's events: the words as they come, no blank line before them");
+	ck(writing == 7, "claude's events: a call being written is known");
+	body = hkSseFinish(&a);
+	ck(body && hkJsonObjectOk(body), "claude's events: the body put back together is valid JSON");
+	char *arr = hkExtractContentArray(body);
+	ck(arr && !strcmp(arr, "[{\"type\":\"thinking\",\"thinking\":\"they said \\\"go\\\", so go\",\"signature\":\"FAKEsig+/=\"},"
+	                       "{\"type\":\"redacted_thinking\",\"data\":\"FAKEhidden\"},"
+	                       "{\"type\":\"text\",\"text\":\"\\nI look in C:\\\\temp.\"},"
+	                       "{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{\"path\": \"a \\\"b\\\".txt\"}},"
+	                       "{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"todo\",\"input\":{}}]"),
+	   "claude's events: every block as it came, a thought with its signature, a call without arguments as {}");
+	ckstr(body, "\"stop_reason\":\"tool_use\"", "claude's events: why it stopped");
+	{
+		aiData d;
+		memset(&d, 0, sizeof(d));
+		hkUpdateUsage(&d, body);
+		ck(d.last_in_tokens == 4127 && d.last_out_tokens == 89 && d.total_cache_read == 4000 && d.total_cache_write == 7,
+		   "claude's events: what it used, counted as a whole reply's, the cached part too");
+	}
+	extracted = aiExtractResponse(body, AI_PROVIDER_ANTHROPIC, &api_err);
+	ck(extracted && !strcmp(extracted, "\nI look in C:\\temp.") && !api_err, "claude's events: the turn reads the words from it");
+	free(extracted); free(arr); free(body); free(seen); hkSseFree(&a);
+
+	/* an error can come inside the stream: alone it is the reply, after some words it says why they end */
+	memset(&a, 0, sizeof(a));
+	a.anthropic = 1;
+	free(hkSseFeed(&a, "data: {\"type\":\"message_start\",\"message\":{\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}"));
+	free(hkSseFeed(&a, "data: {\"type\": \"error\", \"error\": {\"type\": \"overloaded_error\", \"message\": \"Overloaded\"}}"));
+	body = hkSseFinish(&a);
+	extracted = aiExtractResponse(body, AI_PROVIDER_ANTHROPIC, &api_err);
+	ck(api_err && extracted && strstr(extracted, "Overloaded"), "claude's events: an error with nothing before it is an api error");
+	free(extracted); free(body); hkSseFree(&a);
+	memset(&a, 0, sizeof(a));
+	a.anthropic = 1;
+	free(hkSseFeed(&a, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}"));
+	free(hkSseFeed(&a, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}"));
+	free(hkSseFeed(&a, "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}"));
+	body = hkSseFinish(&a);
+	ck(body && strstr(body, "[{\"type\":\"text\",\"text\":\"half\"}],\"stop_reason\":null") && a.error && !a.stop,
+	   "claude's events: words and then an error keep the words, and no reason to have stopped");
+	free(body); hkSseFree(&a);
+
+	/* a call broken off, and a text block of nothing: neither may go back to the server like that */
+	memset(&a, 0, sizeof(a));
+	a.anthropic = 1;
+	free(hkSseFeed(&a, "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}"));
+	free(hkSseFeed(&a, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"\\n\\n\"}}"));
+	free(hkSseFeed(&a, "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"write_file\",\"input\":{}}}"));
+	free(hkSseFeed(&a, "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\": \\\"a\"}}"));
+	body = hkSseFinish(&a);
+	ck(body && strstr(body, "{\"content\":[{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"write_file\",\"input\":{}}],"),
+	   "claude's events: broken arguments are {}, an empty text block is left out");
+	free(body); hkSseFree(&a);
 }
 
 /* --- a long session: folds inside a tool turn, folds of folds, what they keep --- */
@@ -534,6 +672,73 @@ static void long_msg_free(aiData *d) {
 	for (int i = 0; i < d->message_count; i++) { free(d->messages[i].role); free(d->messages[i].content); }
 	free(d->messages); free(d->system_prompt);
 	pthread_mutex_destroy(&d->lock);
+}
+
+/* 12-24: with a Claude API key a trusted folder's replies came whole, all at once at the end; and
+   with tools as text (:toolmode prose) the request streamed while the reply was read as a whole one */
+static void claude_key_tests(void) {
+	char tmpl[] = "/tmp/hakokeyXXXXXX", cwd[PATH_MAX], cmd[256];
+	char *dir = mkdtemp(tmpl);
+	if (!dir || !getcwd(cwd, sizeof cwd)) { printf("FAIL claude key mkdtemp\n"); fails++; return; }
+	char *keep = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
+	setenv("HOME", dir, 1);
+	snprintf(cmd, sizeof cmd, "mkdir -p %s/work", dir);
+	if (system(cmd)) {}
+	snprintf(cmd, sizeof cmd, "%s/work", dir);
+	if (chdir(cmd)) {}
+	hkGrantProjectTrust();
+	int was_t = E.ai_provider_type, was_s = E.ai_stream, was_e = E.ai_tools_enabled, was_m = E.ai_toolmode, was_max = E.ai_max_tokens;
+	char *was_o = E.ai_oauth_provider, *was_ep = E.ai_endpoint, *was_mo = E.ai_model, *was_k = E.ai_api_key;
+	E.ai_provider_type = AI_PROVIDER_ANTHROPIC; E.ai_oauth_provider = NULL; E.ai_endpoint = NULL; E.ai_max_tokens = 0;
+	E.ai_model = "claude-opus-5-5"; E.ai_api_key = strdup("sk-FAKE-test"); E.ai_tools_enabled = 1;
+	aiData d;
+	memset(&d, 0, sizeof(d));
+	pthread_mutex_init(&d.lock, NULL);
+	aiPushMessage(&d, "user", "read the files");
+	hkReqParts rp;
+	int was_c = E.ai_prompt_cache;
+	E.ai_stream = 1; E.ai_toolmode = 0; E.ai_prompt_cache = 1;
+	ck(hkProjectTrusted() && aiBuildRequest(&d, AI_PROVIDER_ANTHROPIC, &rp) == 0, "claude key: a request in a trusted folder builds");
+	ck(rp.stream && rp.native && strstr(rp.body, "\"tools\":[") && strstr(rp.body, "\"stream\":true") && strstr(rp.body, "\"max_tokens\":32000"),
+	   "claude key: a trusted folder's replies stream, tools and all, with room for a long one");
+	ckstr(rp.body, "\"max_tokens\":32000,\"cache_control\":{\"type\":\"ephemeral\"},", "claude key: the request asks for the chat to be kept, not the prompt alone (12-26)");
+	ck(hkJsonSkip(rp.body, 0) && !*hkJsonSkip(rp.body, 0), "claude key: and is whole JSON");
+	ckstr(rp.headers, "text/event-stream", "claude key: and the headers ask for it");
+	free(rp.url); free(rp.headers); free(rp.body);
+	E.ai_toolmode = 1;
+	ck(aiBuildRequest(&d, AI_PROVIDER_ANTHROPIC, &rp) == 0, "claude key: with tools as text it builds");
+	ck(rp.stream && !rp.native && strstr(rp.body, "\"stream\":true") && !strstr(rp.body, "\"tools\":["),
+	   "claude key: tools as text stream too, and are read as they are asked for");
+	ckstr(rp.body, "\"max_tokens\":32000,\"cache_control\":", "claude key: tools as text: kept too");
+	free(rp.url); free(rp.headers); free(rp.body);
+	E.ai_prompt_cache = 0;
+	ck(aiBuildRequest(&d, AI_PROVIDER_ANTHROPIC, &rp) == 0 && !strstr(rp.body, "cache_control"), "claude key: prompt_cache=0 asks for nothing");
+	E.ai_prompt_cache = was_c;
+	free(rp.url); free(rp.headers); free(rp.body);
+	/* a sign-in to another provider in the middle of a chat with tools (12-26) */
+	aiPushMessageRaw(&d, "assistant", "[{\"type\":\"text\",\"text\":\"I look first.\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"list_dir\",\"input\":{}}]");
+	aiPushMessageRaw(&d, "user", "[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"a.txt\"},{\"type\":\"text\",\"text\":\"(sent while you were working) and b\"}]");
+	aiPushMessage(&d, "assistant", "One file.");
+	ck(aiBuildRequest(&d, AI_PROVIDER_ANTHROPIC, &rp) == 0 && strstr(rp.body, "tool_use_id"), "another provider: Claude itself gets its tool turns as they were");
+	free(rp.url); free(rp.headers); free(rp.body);
+	ck(aiBuildRequest(&d, AI_PROVIDER_OPENAI, &rp) == 0 && !strstr(rp.body, "tool_use") && !strstr(rp.body, "tool_result"), "another provider: none in Claude's shape goes to an OpenAI host");
+	ckstr(rp.body, "{\"role\":\"assistant\",\"content\":\"I look first.\"},{\"role\":\"user\",\"content\":\"(sent while you were working) and b\"}", "another provider: what was said stays, by who said it");
+	free(rp.url); free(rp.headers); free(rp.body);
+	aiPushMessageBody(&d, "assistant", "\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{}\"}}]");
+	aiPushMessageBody(&d, "tool", "\"tool_call_id\":\"c1\",\"content\":\"a.txt\"");
+	ck(aiBuildRequest(&d, AI_PROVIDER_ANTHROPIC, &rp) == 0 && !strstr(rp.body, "tool_calls") && !strstr(rp.body, "\"role\":\"tool\""), "another provider: nor an OpenAI one's to Claude");
+	free(rp.url); free(rp.headers); free(rp.body);
+	E.ai_stream = 0; E.ai_toolmode = 0;
+	ck(aiBuildRequest(&d, AI_PROVIDER_ANTHROPIC, &rp) == 0, "claude key: with ai_stream off it builds");
+	ck(!rp.stream && !strstr(rp.body, "\"stream\"") && strstr(rp.body, "\"max_tokens\":16000"), "claude key: ai_stream=0 still asks for a whole reply");
+	free(rp.url); free(rp.headers); free(rp.body); free(E.ai_api_key);
+	E.ai_provider_type = was_t; E.ai_stream = was_s; E.ai_tools_enabled = was_e; E.ai_toolmode = was_m; E.ai_max_tokens = was_max;
+	E.ai_oauth_provider = was_o; E.ai_endpoint = was_ep; E.ai_model = was_mo; E.ai_api_key = was_k;
+	long_msg_free(&d);
+	if (keep) { setenv("HOME", keep, 1); free(keep); } else unsetenv("HOME");
+	if (chdir(cwd)) {}
+	snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+	if (system(cmd)) {}
 }
 
 /* 11-23: the plan's usage, read from what each reply's headers say (Claude's ring). */
@@ -861,6 +1066,23 @@ static void resume_tests(void) {
 	   "one hako, two models: its chat comes back as it was");
 	clCleanupAI(&a);
 
+	/* :sessions read a file hako stopped writing, and said there was no history (12-26) */
+	E.session_id = strdup("resumequote");
+	hkLogMessage("user", "say \"h\303\251llo\"\nplease");
+	memset(&a, 0, sizeof a);
+	clInitAI(&a);
+	hkHandleSlash(&a, ":sessions");
+	int listed = 0, others = 0;
+	for (int i = 0; i < a.history_count; i++) {
+		if (a.history[i] && !strncmp(a.history[i], "*resumequote  0m ", 17) && strstr(a.history[i], "say \"h\303\251llo\" please")) listed = 1;
+		if (a.history[i] && a.history[i][0] == ' ' && strstr(a.history[i], "resumeswitch  0m ")) others = 1;
+	}
+	ck(listed && others, ":sessions: every chat of the folder, the open one marked, its first words as they were typed");
+	hkHandleSlash(&a, ":history");                   /* the same dead file, named to whoever looked for the chat */
+	const char *file = a.history_count ? a.history[a.history_count - 1] : "";
+	ck(file && strstr(file, "/sessions/resumequote.jsonl") && access(file, F_OK) == 0, ":history: the chat's own file, and it is there");
+	clCleanupAI(&a);
+
 	/* a chat of notices only (a second hako's own, never used) is not listed */
 	E.session_id = strdup("onlynotices");
 	hkLogMessage("system", "no hako or chat by that name here");
@@ -924,6 +1146,23 @@ static void long_session_tests(void) {
 	ck(a.messages[1].content && !strstr(a.messages[1].content, "tool_use_id"), "its digest has no raw tool JSON");
 	ck(a.messages[2].raw && !strcmp(a.messages[2].role, "assistant") && strstr(a.messages[2].content, "tool_use"),
 	   "the tail opens on a tool call, so no tool result is orphaned");
+	/* Claude's thoughts are good only behind what they were had behind (12-26) */
+	for (int i = 2; i < a.message_count; i += 2) {
+		snprintf(m, sizeof(m), "[{\"type\":\"thinking\",\"thinking\":\"a ] } \\\"type\\\"\",\"signature\":\"FAKE%d\"},{\"type\":\"redacted_thinking\",\"data\":\"FAKE\"},"
+		         "{\"type\":\"tool_use\",\"id\":\"t%d\",\"name\":\"grep\",\"input\":{\"pattern\":\"thinking\"}}]", i, i);
+		free(a.messages[i].content); a.messages[i].content = strdup(m);
+	}
+	ck(a.message_count == 8 && hkDropThoughts(&a, 4) == 4 && strstr(a.messages[2].content, "FAKE2") && !strstr(a.messages[4].content, "FAKE") && !strstr(a.messages[6].content, "FAKE"),
+	   "thoughts: those from the change on go, the hidden ones too, an earlier one stays");
+	ck(!strcmp(a.messages[4].content, "[{\"type\":\"tool_use\",\"id\":\"t4\",\"name\":\"grep\",\"input\":{\"pattern\":\"thinking\"}}]"), "thoughts: the call beside one is left as it was");
+	for (int i = 0; i < 20; i++) {
+		aiPushMessageRaw(&a, "assistant", a.messages[2].content);
+		aiPushMessageRaw(&a, "user", a.messages[3].content);
+	}
+	int stale = 0;
+	ck(hkCompactHistory(&a) > 0 && a.message_count == 8, "a chat with thoughts folds");
+	for (int i = 0; i < a.message_count; i++) stale += strstr(a.messages[i].content, "\"thinking\"") != NULL && strstr(a.messages[i].content, "signature") != NULL;
+	ck(!stale, "and none is left in what the fold keeps: what stood before them is gone");
 	long_msg_free(&a);
 
 	/* the same with the OpenAI shape: one call, then its "tool" answer */
@@ -1241,6 +1480,11 @@ static void model_limit_tests(void) {
 	ck(strstr(hk_last_error, "not open to a Claude sign-in") && strstr(hk_last_error, ":login anthropic-api"),
 	   "model limits: a sign-in's refusal is said plainly, with the API key way out");
 	ck(hkModelLimited("claude-opus-5-5") && !hkModelLimited("claude-opus-5"), "model limits: that model is noted for that sign-in, no other");
+	/* esc before a reply's first word blamed the network and the credential (12-26) */
+	E.interrupt = 1;
+	hkReportEmpty(&d, NULL, "response");
+	ck(!strcmp(hk_last_error, "(interrupted)"), "a reply you stopped before its first word is no error");
+	E.interrupt = 0;
 	char list[3][96] = { "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5" };
 	ck(hkModelsDropLimited(list, 3) == 2 && !strcmp(list[0], "claude-opus-5") && !strcmp(list[1], "claude-sonnet-5-5"),
 	   "model limits: the lists leave it out");
@@ -1456,8 +1700,7 @@ static void skill_tests(void) {
 	setenv("HOME", home, 1);
 
 	aiData d;
-	memset(&d, 0, sizeof(d));
-	pthread_mutex_init(&d.lock, NULL);
+	clInitAI(&d);
 	int n = hkLoadSkills(&d);
 	ck(n == 1, "the skill is found");
 	ckstr(d.system_prompt, "Does a demonstration thing.", "the description reaches the prompt");
@@ -1474,6 +1717,33 @@ static void skill_tests(void) {
 	free(d.system_prompt); d.system_prompt = NULL;
 	n = hkLoadSkills(&d);
 	ck(n == 2, "both skills are found");
+
+	/* one installed from a repository is a folder, and :skill uninstall said there was none (12-26) */
+	snprintf(cmd, sizeof cmd, "cd %s/.hako/skills && mkdir gone mine out && for i in 1 2 3 4 5; do echo x > gone/$i.md; done && "
+	         "printf -- '---\\nname: gone\\ndescription: g\\n---\\n' > gone/SKILL.md && cp gone/SKILL.md mine/ && mkdir mine/notes && echo y > mine/notes/y && "
+	         "cp gone/SKILL.md out/ && mv out ../out && ln -s ../out linked && echo z > ../keep.md", home);
+	if (system(cmd)) {}
+	hkHandleSlash(&d, ":skill uninstall gone");
+	ckstr(d.history[d.history_count - 1], "uninstalled: gone", ":skill uninstall: a skill that is a folder");
+	snprintf(cmd, sizeof cmd, "%s/.hako/skills/gone", home);
+	ck(access(cmd, F_OK) != 0, ":skill uninstall: and the folder is gone");
+	hkHandleSlash(&d, ":skill uninstall mine");
+	snprintf(cmd, sizeof cmd, "%s/.hako/skills/mine/notes/y", home);
+	ck(strstr(d.history[d.history_count - 1], "not all of mine") && access(cmd, F_OK) == 0, ":skill uninstall: a folder of someone's own in there stays");
+	hkHandleSlash(&d, ":skill uninstall linked");
+	snprintf(cmd, sizeof cmd, "%s/.hako/skills/linked", home);
+	struct stat lk;
+	int still = lstat(cmd, &lk) == 0;
+	snprintf(cmd, sizeof cmd, "%s/.hako/out/SKILL.md", home);
+	ck(!still && access(cmd, F_OK) == 0, ":skill uninstall: a link goes, and not what it leads to");
+	hkHandleSlash(&d, ":skill uninstall ../keep");
+	snprintf(cmd, sizeof cmd, "%s/.hako/keep.md", home);
+	ckstr(d.history[d.history_count - 1], "no skill ../keep", ":skill uninstall: a name is a name");
+	ck(access(cmd, F_OK) == 0, ":skill uninstall: and nothing outside the skills goes");
+	snprintf(cmd, sizeof cmd, "rm -rf %s/.hako/skills/mine %s/.hako/out %s/.hako/keep.md", home, home, home);
+	if (system(cmd)) {}
+	hkPromptInvalidate();
+	ck(hkLoadSkills(&d) == 2, ":skill uninstall: the others are still there");
 	ckstr(d.system_prompt, "SHORTBODY", "a small skill is still inlined in full");
 	printf("  (system prompt with 1 summarised skill: %zu bytes)\n", big_prompt);
 
@@ -1607,6 +1877,27 @@ static void skill_roots_tests(void) {
 	int seen_agents = 0, dupes = 0;
 	for (int i = 0; i < hk_skill_n; i++) { if (!strcmp(hk_skill_names[i], "agentsone")) seen_agents++; if (!strcmp(hk_skill_names[i], "dupe")) dupes++; }
 	ck(seen_agents == 1 && dupes == 1, "the /<skill> list has each skill once");
+	/* one named like a command of hako's own was nowhere: not in :skills, and :use said there was none (12-26) */
+	snprintf(cmd, sizeof cmd, "mkdir -p %s/.hako/skills/memory && printf -- '---\\nname: memory\\ndescription: >\\n  Remembers things.\\n---\\nM\\n' > %s/.hako/skills/memory/SKILL.md", dir, dir);
+	if (system(cmd)) {}
+	aiData c; clInitAI(&c);
+	hkPromptInvalidate();
+	int cmds = hkCmdCount(), at = hkCmdFind("memory", 6);
+	ck(hk_skill_n == 5 && cmds == HK_NCMDS + 4 && at >= 0 && at < HK_NCMDS, "a skill named like a command is on the list, and /memory stays the command's");
+	hkHandleSlash(&c, ":skills");
+	int told = 0, slash = 0;
+	for (int i = 0; i < c.history_count; i++) { told += strstr(c.history[i], ":use memory") != NULL; slash += strstr(c.history[i], "/agentsone") != NULL; }
+	ck(told == 1 && slash == 1, ":skills says how each one is turned on");
+	hkHandleSlash(&c, ":use memory");
+	ck(E.ai_active_skills && !strcmp(E.ai_active_skills, "memory"), "and :use turns it on");
+	hkHandleSlash(&c, ":use none");
+	/* a local model's prompt holds only the skills that are on, and the count after a change was taken from it */
+	enum aiProviderType was = E.ai_provider_type;
+	E.ai_provider_type = AI_PROVIDER_MITHRAEUM;
+	hkHandleSlash(&c, ":skills reload");
+	ckstr(c.history[c.history_count - 1], "reloaded 5 skill", "the count is the skills there are, with a local model too");
+	E.ai_provider_type = was;
+	aiFreeMessages(&c);
 	E.ai_auto_approve = 1;
 	char *rs = hkExecTool("read_skill", "{\"skill\":\"agentsone\",\"path\":\"SKILL.md\"}");
 	ckstr(rs, "AGENTS ROOT", "read_skill finds a skill outside ~/.hako/skills");
@@ -1779,6 +2070,21 @@ static void guard_tests(void) {
 	ckstr(r, "wrote", "a body that only starts like one is written"); free(r);
 	r = hkExecTool("write_file", "{\"path\":\"fresh.txt\",\"content\":\"new\\n\"}");
 	ckstr(r, "new file", "a file this hako never read is written as before"); free(r);
+	/* 12-24: a file it had written or read, gone since, was turned down as changed until hako
+	   started again, while reading it said there is no such file */
+	snprintf(f, sizeof f, "%s/gone.txt", proj);
+	r = hkExecTool("write_file", "{\"path\":\"gone.txt\",\"content\":\"one\\n\"}"); free(r);
+	remove(f);
+	r = hkExecTool("write_file", "{\"path\":\"gone.txt\",\"content\":\"two\\n\"}");
+	ckstr(r, "new file", "a file it wrote, deleted since, can be made again"); free(r);
+	r = hkExecTool("read_file", "{\"path\":\"gone.txt\"}"); free(r);
+	remove(f);
+	r = hkExecTool("write_file", "{\"path\":\"gone.txt\",\"content\":\"three\\n\"}");
+	ckstr(r, "new file", "and so can one it read"); free(r);
+	remove(f);
+	hk_fs_write(f, "theirs\n", 7, 0);
+	r = hkExecTool("write_file", "{\"path\":\"gone.txt\",\"content\":\"four\\n\"}");
+	ckstr(r, "changed since you last read it", "one that came back with another text is still kept from it"); free(r);
 
 	/* the lock: while another holds the folder's write lock, a write waits for it */
 	char dirst[PATH_MAX], lk[PATH_MAX + 16];
@@ -2046,13 +2352,48 @@ static void orphan_tool_close_tests(void) {
 /* Anthropic reports a transient overload as an SSE error EVENT, which the
    delta loop ignored -> "empty response" with no cause and no retry. */
 static void stream_error_tests(void) {
-	ck( hkRetryableStreamError("data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}"),
-	    "overloaded_error is retryable");
-	ck( hkRetryableStreamError("{\"type\": \"error\", \"error\": {\"type\": \"api_error\"}}"),
-	    "api_error is retryable (spaced JSON too)");
-	ck(!hkRetryableStreamError(""), "an empty body is not a provider error");
-	ck(!hkRetryableStreamError("data: {\"type\":\"content_block_delta\"}"),
-	    "an ordinary delta is not an error");
+	static const char *const busy[] = {
+		"data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}",
+		"{\"type\": \"error\", \"error\": {\"type\": \"api_error\"}}",
+		"{\"type\":\"error\",\"error\":{\"type\":\"timeout_error\",\"message\":\"Request timed out\"}}",
+		"[{\"error\":{\"code\":503,\"message\":\"The model is busy. Please try again later.\",\"status\":\"UNAVAILABLE\"}}]",
+		"{\"error\":{\"message\":\"The server had an error\",\"type\":\"server_error\",\"param\":null,\"code\":null}}",
+		"{\"error\":{\"message\":\"Provider returned error\",\"code\":502}}",
+		"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_is_overloaded\"}}}",
+		"<html><head><title>502 Bad Gateway</title></head></html>",
+	};
+	static const char *const mine[] = {
+		"", "data: {\"type\":\"content_block_delta\"}",
+		"{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"model: claude-nope\"}}",
+		"{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}",
+		"{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"max_tokens: too large\"}}",
+		"{\"error\":{\"message\":\"No such model\",\"code\":404}}",
+	};
+	int said = 0, wrong = 0;
+	for (size_t i = 0; i < sizeof busy / sizeof *busy; i++) said += hkServerBusy(busy[i]);
+	for (size_t i = 0; i < sizeof mine / sizeof *mine; i++) wrong += hkServerBusy(mine[i]);
+	ck(said == (int)(sizeof busy / sizeof *busy), "a server that is busy or fell over is known, whoever's it is");
+	ck(wrong == 0 && !hkServerBusy(NULL), "a request it turned down is not: asking again would get the same");
+
+	/* a router says inside the stream, after a 200, that its provider fell over: a turn ended there without a word */
+	hkSseAcc a;
+	int api_err;
+	memset(&a, 0, sizeof(a));
+	free(hkSseFeed(&a, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}],\"error\":null}"));
+	ck(!a.error, "a chunk with no error in it is none");
+	free(hkSseFeed(&a, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\": \\\"a\"}}]}}]}"));
+	free(hkSseFeed(&a, "data: {\"id\":\"g1\",\"error\":{\"code\":502,\"message\":\"Provider disconnected\"},\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}]}"));
+	char *body = hkSseFinish(&a), *said_it = aiExtractResponse(body, AI_PROVIDER_OPENAI, &api_err);
+	ck(api_err && said_it && strstr(said_it, "Provider disconnected") && hkServerBusy(body), "an error inside the stream is the reply when no words came");
+	ck(body && !strstr(body, "tool_calls"), "and a call it broke off is not run");
+	free(body); free(said_it); hkSseFree(&a);
+	memset(&a, 0, sizeof(a));
+	free(hkSseFeed(&a, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half, with \\\"error\\\": {\\\"message\\\": 1} in it\"}}]}"));
+	ck(!a.error, "a reply that writes of an error is none");
+	free(hkSseFeed(&a, "data: {\"error\":{\"code\":502,\"message\":\"Provider disconnected\"},\"choices\":[]}"));
+	body = hkSseFinish(&a);
+	ck(body && strstr(body, "half, with") && a.error, "words that came before it are kept, and why they end is known");
+	free(body); hkSseFree(&a);
 }
 
 /* An SSE line longer than the read buffer used to arrive in pieces: the
@@ -2429,12 +2770,33 @@ static void cost_tests(void) {
 	hkUpdateUsage(&d1, "{\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":2000,"
 	                   "\"cache_read_input_tokens\":10000,\"output_tokens\":500}}");
 	double c = hkSessionCostUSD(&d1);
-	ck(c > 0.02799 && c < 0.02801, "Anthropic's wire: a cache write at 1.25 and a read at 0.1, on top of input");
+	ck(c > 0.02599 && c < 0.02601, "Anthropic's wire: a cache write at 1.25 and a read at 0.05, on top of input");
 	aiData d2; clInitAI(&d2);
 	hkUpdateUsage(&d2, "{\"usage\":{\"prompt_tokens\":13000,\"completion_tokens\":500,"
 	                   "\"prompt_tokens_details\":{\"cached_tokens\":10000,\"cache_write_tokens\":2000}}}");
 	c = hkSessionCostUSD(&d2);
-	ck(c > 0.02799 && c < 0.02801, "a router's wire, the cached part inside prompt_tokens: the same call, the same price");
+	ck(c > 0.02599 && c < 0.02601, "a router's wire, the cached part inside prompt_tokens: the same call, the same price");
+	ck(d1.total_in_tokens == 13000 && d2.total_in_tokens == 13000, "and the same count: all that went up, the cached part too");
+	/* what a million tokens read back cost, by model, and a router's way to spell one (12-26) */
+	static const struct { const char *model; double back; } RD[] = {
+		{ "claude-opus-5-6", 0.20 }, { "anthropic/claude-sonnet-5.6", 0.10 }, { "claude-sonnet-5", 0.20 }, { "claude-opus-4-8", 0.50 },
+		{ "claude-fable-5-2", 0.20 }, { "anthropic/claude-fable-5.1", 0.25 }, { "claude-fable-5", 1.0 }, { "claude-haiku-4-5", 0.10 },
+	};
+	for (size_t i = 0; i < sizeof RD / sizeof *RD; i++) {
+		E.ai_model = (char *)RD[i].model;
+		aiData r; clInitAI(&r);
+		hkUpdateUsage(&r, "{\"usage\":{\"input_tokens\":0,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":1000000,\"output_tokens\":1}}");
+		c = hkSessionCostUSD(&r);
+		if (c < RD[i].back || c > RD[i].back + 0.0001) { printf("FAIL a cache read with %s (got %.4f want %.4f)\n", RD[i].model, c, RD[i].back); fails++; }
+	}
+	E.ai_model = "anthropic/claude-haiku-5.5";                    /* $0.10 in and $0.50 out, up to a prompt of 100,000 */
+	aiData h; clInitAI(&h);
+	hkUpdateUsage(&h, "{\"usage\":{\"prompt_tokens\":100000,\"completion_tokens\":1000}}");
+	c = hkSessionCostUSD(&h);
+	ck(c > 0.01049 && c < 0.01051, "Haiku 5.5 through a router: its own price, not another Claude's");
+	hkUpdateUsage(&h, "{\"usage\":{\"prompt_tokens\":200000,\"completion_tokens\":1000,\"prompt_tokens_details\":{\"cached_tokens\":150000}}}");
+	c = hkSessionCostUSD(&h) - c;
+	ck(c > 0.03499 && c < 0.03501, "past 100,000 five times as much, the cached part counted in");
 	E.ai_model = "gpt-4o";                                        /* $2.50 in */
 	aiData d3; clInitAI(&d3);
 	hkUpdateUsage(&d3, "{\"usage\":{\"prompt_tokens\":10000,\"completion_tokens\":0,"
@@ -2484,7 +2846,12 @@ static void bar_climb_tests(void) {
 	BAR_AT(40);  ck(clBarUpToTop() == 4, "bar: narrowed to 40, the rule takes three");
 	cl_composing = 1; cl_line_prompt = "> "; cl_line_buf = line; cl_line_len = 150; cl_line_cur = 150;
 	BAR_AT(120); ck(clBarUpToTop() == 3, "bar: a typed line is one soft-wrapped line: 152 cells at 120 wide put the cursor a row down");
+	/* at the prompt, no turn running, the same: it was not counted there, and a long message left
+	   the bar's top rule behind when it was sent, at the turn's end and at a question (12-25) */
 	cl_composing = 0;
+	BAR_AT(120); ck(clBarUpToTop() == 3, "bar: and the same with no turn running");
+	BAR_AT(100); cl_redraw_oldrpos = 1; ck(clBarUpToTop() == 3, "bar: so does a cursor on the line's second row, the width unchanged");
+	cl_line_buf = NULL;
 	BAR_AT(120);
 	{
 		FILE *cap = tmpfile();
@@ -2517,14 +2884,14 @@ static void turn_usage_tests(void) {
 	aiData d; clInitAI(&d);
 	char u[128];
 	hkUpdateUsage(&d, "{\"usage\":{\"prompt_tokens\":5000,\"completion_tokens\":100}}");   /* an earlier turn */
-	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_sent0 = d.sent_tokens;
+	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd;
 	hkTurnUsage(u, sizeof u, &d);
 	ck(!u[0], "a turn that has not called the model yet says nothing");
 	hkUpdateUsage(&d, "{\"usage\":{\"prompt_tokens\":20000,\"completion_tokens\":500}}");
 	hkUpdateUsage(&d, "{\"usage\":{\"prompt_tokens\":28000,\"completion_tokens\":700}}");
 	hkTurnUsage(u, sizeof u, &d);
 	ck(!strcmp(u, " \xC2\xB7 2 calls \xC2\xB7 \xE2\x86\x91" "48k \xE2\x86\x93" "1.2k \xC2\xB7 $0.13"), "its own calls, tokens and price, not the earlier turn's");
-	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_sent0 = d.sent_tokens;
+	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd;
 	hkUpdateUsage(&d, "{\"usage\":{\"prompt_tokens\":3000,\"completion_tokens\":50}}");
 	hkTurnUsage(u, sizeof u, &d);
 	ck(!strcmp(u, " \xC2\xB7 \xE2\x86\x91" "3.0k \xE2\x86\x93" "50 \xC2\xB7 $0.008"), "one call is not counted out loud; under a cent shows three places");
@@ -2537,25 +2904,25 @@ static void turn_usage_tests(void) {
 	E.ai_oauth_provider = "github-copilot";
 	hkTurnUsage(u, sizeof u, &d);
 	ck(!strcmp(u, " \xC2\xB7 2 calls \xC2\xB7 \xE2\x86\x91" "14k \xE2\x86\x93" "80"), "a plan's flat rate has no price");
-	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_sent0 = d.sent_tokens;
+	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd;
 	d.call_in_est = 2100;
 	hkTurnUsage(u, sizeof u, &d);
 	ck(!strcmp(u, " \xC2\xB7 \xE2\x86\x91~2.1k \xE2\x86\x93" "0"), "a turn's first call shows the moment it goes out");
 	d.call_in_est = 0;
 	E.ai_oauth_provider = NULL; E.ai_provider_type = AI_PROVIDER_ANTHROPIC; E.ai_model = "claude-sonnet-4-5";
-	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_sent0 = d.sent_tokens;
+	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd;
 	hkUpdateUsage(&d, "{\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":40000,\"output_tokens\":200}}");
 	hkTurnUsage(u, sizeof u, &d);
 	ck(strstr(u, "\xE2\x86\x91" "41k \xE2\x86\x93" "200") != NULL, "Claude's own wire: what went up counts the cached part");
 	E.ai_provider_type = AI_PROVIDER_OPENAI;
-	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_sent0 = d.sent_tokens;
+	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd;
 	hkUpdateUsage(&d, "{\"usage\":{\"prompt_tokens\":41000,\"completion_tokens\":200,\"prompt_tokens_details\":{\"cached_tokens\":40000}}}");
 	hkTurnUsage(u, sizeof u, &d);
 	ck(strstr(u, "\xE2\x86\x91" "41k \xE2\x86\x93" "200") != NULL, "a router's count, which holds it already, is not counted twice");
 	/* 12-21: a reply hako hung up on at its tool call (ChatGPT's text dialect: that API
 	   takes no stop sequence, and its count comes after the call) went uncounted */
 	E.ai_oauth_provider = "chatgpt"; E.ai_model = "gpt-5.5";
-	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_sent0 = d.sent_tokens; d.turn_est0 = d.est_calls;
+	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_est0 = d.est_calls;
 	d.call_in_est = 4000; d.call_out_est = 60;
 	hkUpdateUsage(&d, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"</tool>\"}");
 	hkTurnUsage(u, sizeof u, &d);
@@ -2564,7 +2931,7 @@ static void turn_usage_tests(void) {
 	hkUpdateUsage(&d, "{\"response\":{\"usage\":{\"input_tokens\":4100,\"output_tokens\":20}}}");
 	hkTurnUsage(u, sizeof u, &d);
 	ck(!strcmp(u, " \xC2\xB7 2 calls \xC2\xB7 \xE2\x86\x91~8.1k \xE2\x86\x93~80"), "the next call's real count adds to it, the turn still marked ~");
-	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_sent0 = d.sent_tokens; d.turn_est0 = d.est_calls;
+	d.turn_in0 = d.total_in_tokens; d.turn_out0 = d.total_out_tokens; d.turn_calls0 = d.calls; d.turn_cost0 = d.cost_usd; d.turn_est0 = d.est_calls;
 	d.call_in_est = 500;
 	hkUpdateUsage(&d, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}");
 	hkTurnUsage(u, sizeof u, &d);
@@ -2637,6 +3004,283 @@ static void stale_read_tests(void) {
 	char cmd[PATH_MAX + 16];
 	snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
 	if (system(cmd)) { /* best effort */ }
+}
+
+/* the few file commands a page and the phone app have for a shell (hkMiniShell, 12-25) */
+static void phone_shell(const char *cmd, const char *want) {
+	char *r = hkMiniShell(cmd), what[300];
+	snprintf(what, sizeof what, "phone shell: %.200s", cmd);
+	ckstr(r, want, what);
+	free(r);
+}
+static void phone_shell_tests(void) {
+#ifndef _WIN32
+	char tmpl[] = "/tmp/hakophoneXXXXXX", cwd[PATH_MAX], cmd[256];
+	char *dir = mkdtemp(tmpl);
+	if (!dir || !getcwd(cwd, sizeof cwd)) { printf("FAIL phone shell mkdtemp\n"); fails++; return; }
+	char *keep = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
+	setenv("HOME", dir, 1);
+	snprintf(cmd, sizeof cmd, "mkdir -p %s/work && cd %s/work && echo milk > a.txt && printf k > keep.txt && printf 'P\\000NG' > pic.png", dir, dir);
+	if (system(cmd)) {}
+	snprintf(cmd, sizeof cmd, "%s/work", dir);
+	if (chdir(cmd)) {}
+	int was = E.ai_provider_type;
+	E.ai_provider_type = AI_PROVIDER_MITHRAEUM;
+	phone_shell("ls", "a.txt"); phone_shell("cat a.txt", "milk"); phone_shell("echo eggs >> a.txt", "added 5 bytes"); phone_shell("tail -1 a.txt", "eggs");
+	phone_shell("cat a.txt | grep x", "a pipe"); phone_shell("rm *.txt", "a wildcard");
+	phone_shell("mkdir -p sub/x && cp a.txt sub/x", "copied a.txt to sub/x/a.txt"); phone_shell("mv sub/x/a.txt 'my list.txt'", "moved");
+	phone_shell("cat 'my list.txt'", "eggs"); phone_shell("cp a.txt 'my list.txt'", "already exists");
+	phone_shell("rm 'my list.txt'", "kept in .hako/trash"); phone_shell("cat 'my list.txt'", "no such file");
+	phone_shell("rm ../out.txt", "outside"); phone_shell("echo hi > ../../x", "outside"); phone_shell("cat /etc/passwd", "outside");
+	/* a picture: not printed, and moved, copied and thrown away byte for byte */
+	phone_shell("cat pic.png", "not a text file"); phone_shell("cp pic.png sub/", "copied pic.png to sub/pic.png"); phone_shell("mv sub/pic.png sub/b.png", "moved");
+	long n = 0, m = 0;
+	char *x = hk_fs_read("pic.png", 0, &n), *y = hk_fs_read("sub/b.png", 0, &m);
+	ck(x && y && n == m && !memcmp(x, y, (size_t)n), "phone shell: a picture copied and moved is the same, byte for byte");
+	free(x); free(y);
+	phone_shell("rm pic.png", "kept in .hako");
+	/* folders: moved as they are, thrown away only with -r, never the project or hako's own */
+	phone_shell("rm sub", "is a folder"); phone_shell("cp sub other", "is a folder"); phone_shell("mv sub other", "moved sub to other"); phone_shell("ls other", "b.png");
+	phone_shell("rm -r other", "kept in .hako/trash"); phone_shell("ls other", "no such file"); phone_shell("rm -rf .", "stays where it is"); phone_shell("rm -rf .hako", "stays where it is"); phone_shell("mv . x", "stays where it is");
+	phone_shell("python3 x.py", "no programs"); phone_shell("echo $HOME", "$"); phone_shell("echo new > keep.txt", "already exists and nothing was written");
+	phone_shell("echo 'a\nb' > n.txt; cat n.txt", "a\nb"); phone_shell("wc a.txt", "2 2 10"); phone_shell("cat nope && rm a.txt", "no such file"); phone_shell("cat a.txt", "milk");
+	phone_shell("echo \"unclosed", "quote"); phone_shell("", "nothing to say");
+	/* the endings a model puts on a command by habit: read as a file named 2, and as one outside the project */
+	phone_shell("cat a.txt 2>/dev/null", "milk\neggs\n"); phone_shell("ls gone 2>&1", "gone: no such file"); phone_shell("touch t.txt > /dev/null 2>&1 && rm t.txt", "removed t.txt");
+	phone_shell("cat a.txt >/dev/null", "nothing to say"); phone_shell("echo 2 >> a.txt && tail -1 a.txt", "2\n");
+	/* a refusal says why, and nothing is lost */
+	mkdir("shut", 0755); close(open("shut/in.txt", O_CREAT | O_WRONLY, 0644)); chmod("shut", 0555);
+	if (geteuid() != 0) { phone_shell("mv shut/in.txt out.txt", "Permission denied"); phone_shell("ls shut", "in.txt"); phone_shell("touch shut/new.txt", "Permission denied"); }
+	chmod("shut", 0755);
+	E.ai_provider_type = was;
+	if (keep) { setenv("HOME", keep, 1); free(keep); } else unsetenv("HOME");
+	if (chdir(cwd)) {}
+	snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+	if (system(cmd)) {}
+#endif
+}
+
+/* A resize, or the end of a turn, while a slow terminal takes what is drawn: the write was cut
+   short, and the C library dropped the rest of its buffer (12-26) */
+#ifndef _WIN32
+static int slow_pipe[2];
+static long slow_got;
+static void slow_nudge(int sig) { (void)sig; }
+static void *slow_reader(void *a) {
+	char b[4096];
+	ssize_t n;
+	hkBlockWinch();
+	for (int i = 0; i < 4; i++) { usleep(30000); pthread_kill(g_main_thread, SIGWINCH); }      /* the pipe is full by now */
+	while ((n = read(slow_pipe[0], b, sizeof b)) > 0) {
+		for (ssize_t i = 0; i < n; i++) slow_got += b[i] == 'x';
+		if (slow_got < 100000) pthread_kill(g_main_thread, SIGUSR1);
+	}
+	return a;
+}
+#endif
+static void slow_terminal_tests(void) {
+#ifndef _WIN32
+	struct sigaction sa, was_w, was_u;
+	memset(&sa, 0, sizeof sa);
+	sa.sa_handler = slow_nudge;                      /* as clWinchInstall: a wait for a key must end */
+	sigaction(SIGWINCH, &sa, &was_w);
+	sigaction(SIGUSR1, &sa, &was_u);
+	pthread_t t, was_main = g_main_thread;
+	int was_set = g_main_thread_set, out = dup(STDOUT_FILENO);
+	g_main_thread = pthread_self(); g_main_thread_set = 1;
+	fflush(stdout);
+	if (out < 0 || pipe(slow_pipe) != 0) { printf("FAIL slow terminal pipe\n"); fails++; return; }
+	dup2(slow_pipe[1], STDOUT_FILENO);
+	close(slow_pipe[1]);
+	pthread_create(&t, NULL, slow_reader, NULL);
+	clFrameBegin();
+	for (int i = 0; i < 2000; i++) printf("%0100d%c", 0, i % 40 ? 'x' : '\n');
+	for (int i = 0; i < 2000; i++) printf("%.*s", 100, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+	sigset_t in, wait, back, after;
+	pthread_sigmask(SIG_BLOCK, NULL, &in);
+	clFrameYield();
+	pthread_sigmask(SIG_BLOCK, NULL, &wait);
+	clFrameResume();
+	pthread_sigmask(SIG_BLOCK, NULL, &back);
+	clFrameEnd();
+	pthread_sigmask(SIG_BLOCK, NULL, &after);
+	fflush(stdout);
+	dup2(out, STDOUT_FILENO);
+	close(out);
+	pthread_join(t, NULL);
+	close(slow_pipe[0]);
+	g_main_thread = was_main; g_main_thread_set = was_set;
+	sigaction(SIGWINCH, &was_w, NULL);
+	sigaction(SIGUSR1, &was_u, NULL);
+	char what[160];
+	snprintf(what, sizeof what, "slow terminal: a resize in the middle of drawing loses nothing (%ld of 201950 letters)", slow_got);
+	ck(slow_got == 201950, what);
+	ck(sigismember(&in, SIGWINCH) && sigismember(&in, SIGUSR1) && sigismember(&in, SIGUSR2) && sigismember(&back, SIGWINCH)
+	   && !sigismember(&wait, SIGWINCH) && !sigismember(&wait, SIGUSR1) && !sigismember(&after, SIGWINCH) && !sigismember(&after, SIGUSR2),
+	   "slow terminal: it is told of a resize while it waits for a key, and after");
+#endif
+}
+
+static void creds_wipe(void);
+/* 12-25: Nous was never asked how full its plan is, a Claude pass that had run out was asked with
+   as it was, and in the app every turn began with no numbers at all. A pretend curl answers what
+   the file named like the end of the address holds, and notes who was asked with which pass. */
+static char limit_dir[64];
+static void limit_reply(const char *name, const char *json) {
+	char p[128];
+	snprintf(p, sizeof p, "%s/%s", limit_dir, name);
+	hk_fs_write(p, json, strlen(json), 0);
+}
+static char *limit_asked(void) {
+	char p[128];
+	snprintf(p, sizeof p, "%s/asked", limit_dir);
+	char *s = hk_fs_read(p, 0, NULL);
+	return s ? s : strdup("");
+}
+static int limit_pct(const char *name) {
+	for (int i = 0; i < hk_lim_n; i++) if (!strcmp(hk_lim[i].name, name)) return hk_lim[i].pct;
+	return -1;
+}
+static void limit_signin(const char *prov) {
+	creds_wipe();
+	hkApplyProviderAlias(prov);
+	free(E.ai_oauth_provider); E.ai_oauth_provider = strdup(prov);
+	free(E.ai_api_key); E.ai_api_key = strdup("FAKE-pass");
+	char p[128];
+	snprintf(p, sizeof p, "%s/.hako/cache/limits", limit_dir);
+	unlink(p);
+	hk_lim_who[0] = '\0'; hk_lim_n = 0;
+}
+static void limits_ask_tests(void) {
+#ifndef _WIN32
+	char tmpl[] = "/tmp/hakoaskXXXXXX", cmd[160];
+	if (!mkdtemp(tmpl)) { printf("FAIL limits ask mkdtemp\n"); fails++; return; }
+	snprintf(limit_dir, sizeof limit_dir, "%s", tmpl);
+	char *keep = getenv("HOME") ? strdup(getenv("HOME")) : NULL, *path = strdup(getenv("PATH") ? getenv("PATH") : "/usr/bin:/bin");
+	char np[PATH_MAX];
+	snprintf(np, sizeof np, "%s:%s", limit_dir, path);
+	setenv("HOME", limit_dir, 1); setenv("PATH", np, 1);
+	limit_reply("curl", "#!/bin/sh\nd=${0%/*}; u=; h=\n"
+	            "while [ $# -gt 0 ]; do case $1 in https://*) u=$1;; -H) case $2 in @*) h=${2#@};; *) h2=$2;; esac;; esac; shift; done\n"
+	            "echo \"$u $( (cat \"$h\"; echo \"$h2\") 2>/dev/null | grep -io 'FAKE-[a-z0-9-]*' | head -1)\" >> $d/asked\ncat \"$d/${u##*/}\" 2>/dev/null\n");
+	snprintf(cmd, sizeof cmd, "chmod 755 %s/curl", limit_dir);
+	if (system(cmd)) {}
+	if (!G_AI.history) clInitAI(&G_AI);
+	long now = hk_time_unix();
+	char j[1600], *a, *b = NULL; size_t bl = 0, bc = 0;
+	int m;
+
+	limit_signin("nous");
+	hkLimitsFromHeaders("x-ratelimit-limit-requests: 100\r\nx-ratelimit-remaining-requests: 100\r\nx-ratelimit-reset-requests: 3600s\r\n");
+	ck(limit_pct("req") == 0 && !hk_lim_hdr, "limits: how many requests an hour is no plan, so the provider is still asked for it");
+	snprintf(j, sizeof j, "{\"user\":{\"email\":\"FAKE@example.com\"},\"usage_window\":{\"gauges\":["
+	         "{\"id\":\"day\",\"scope\":\"all\",\"label\":\"Today\",\"used_bp\":250,\"resets_at_ms\":%ld000},"
+	         "{\"id\":\"month\",\"scope\":\"all\",\"label\":\"This month\",\"used_bp\":1420,\"resets_at_ms\":%ld000},"
+	         "{\"id\":\"top_tier\",\"scope\":\"top_tier\",\"label\":\"Largest\",\"used_bp\":6000,\"resets_at_ms\":%ld000},"
+	         "{\"id\":\"x\",\"scope\":\"team\",\"label\":\"Team\",\"used_bp\":9900,\"resets_at_ms\":0}]},"
+	         "\"subscription\":{\"monthly_credits\":20,\"credits_remaining\":1},\"paid_service_access\":{\"purchased_credits_remaining\":4.5}}",
+	         now + 3600, now + 90000, now + 90000);
+	limit_reply("account", j);
+	hkLimitsAsk(1);
+	m = hkLimMain(); a = limit_asked();
+	ck(strstr(a, "portal.nousresearch.com/api/oauth/account FAKE-pass") != NULL, "limits: Nous is asked, with its own sign-in");
+	ck(limit_pct("day") == 3 && limit_pct("month") == 14 && limit_pct("largest models") == 60 && limit_pct("Team") < 0
+	   && m >= 0 && !strcmp(hk_lim[m].name, "month") && hk_lim[m].reset == now + 90000,
+	   "limits: Nous's day and month as it counts them, its fullest leads, not the one for some models nor one hako does not know");
+	ck(!strcmp(hk_lim_note, "$4.50 in credits"), "limits: and the credits bought beside the plan");
+	free(a);
+
+	/* the app and the browser start hako anew for every turn */
+	hk_lim_who[0] = '\0'; hk_lim_n = 0; hk_lim_asked = hk_lim_at = 0; hk_lim_note[0] = '\0';
+	hkLimitsJson(&b, &bl, &bc);
+	ck(b && strstr(b, "\"head\":\"month 14%\""), "limits: a hako started anew knows them at once");
+	free(b); b = NULL; bl = bc = 0;
+	hkLimitsAsk(0);
+	a = limit_asked();
+	ck(strstr(a, "account") && !strstr(strstr(a, "account") + 1, "account"), "limits: and does not ask again for ten minutes");
+	free(a);
+	limit_reply("account", "{\"error\":\"invalid_token\",\"message\":\"this pass may not read the account\"}");
+	hk_lim_at -= 7500;
+	hkLimitsAsk(1);
+	int from = G_AI.history_count;
+	hkLimitsSay(&G_AI);
+	ck(hk_lim_n == 4 && G_AI.history_count == from + 6 && strstr(G_AI.history[from + 5], "from 2h 5m ago, not renewed: this pass may not read"),
+	   "limits: refused a second time, the numbers from before stay and say how old they are");
+	snprintf(j, sizeof j, "{\"usage_window\":{\"gauges\":[{\"id\":\"week\",\"scope\":\"all\",\"used_bp\":100,\"resets_at_ms\":0}]},\"subscription\":{},\"paid_service_access\":{}}");
+	limit_reply("account", j);
+	hkLimitsAsk(1);
+	ck(limit_pct("week") == 1 && limit_pct("month") < 0 && limit_pct("largest models") < 0 && limit_pct("req") == 0 && !hk_lim_note[0],
+	   "limits: a window the provider names no more is gone, and so are the credits");
+	hkHandleSlash(&G_AI, ":logout");
+	snprintf(j, sizeof j, "%s/.hako/cache/limits", limit_dir);
+	ck(access(j, F_OK) != 0, "limits: signed out, they are gone from the disk too");
+
+	limit_signin("nous");
+	limit_reply("account", "{\"usage_window\":null,\"subscription\":{\"monthly_credits\":20,\"credits_remaining\":5,\"current_period_end\":\"2030-01-01T00:00:00Z\"}}");
+	hkLimitsAsk(1);
+	ck(hk_lim_n == 1 && limit_pct("month") == 75 && hk_lim[0].reset == 1893456000L, "limits: a Nous plan without windows shows its month of credits");
+
+	limit_signin("nous");
+	snprintf(j, sizeof j, "x-nous-credits-window-gauges: [{\"id\":\"day\",\"scope\":\"all\",\"label\":\"Today\",\"used_bp\":1250,\"resets_at_ms\":%ld000},"
+	         "{\"id\":\"week\",\"scope\":\"all\",\"label\":\"This week\",\"used_bp\":4000,\"resets_at_ms\":%ld000}]\r\n"
+	         "x-ratelimit-limit-requests: 100\r\nx-ratelimit-remaining-requests: 30\r\nx-ratelimit-reset-requests: 3600s\r\n", now + 3600, now + 90000);
+	hkLimitsFromHeaders(j);
+	m = hkLimMain();
+	ck(limit_pct("day") == 13 && limit_pct("req") == 70 && m >= 0 && !strcmp(hk_lim[m].name, "week") && hk_lim_hdr,
+	   "limits: Nous's reply carries them as well, and its plan leads a ceiling that refills by itself");
+
+	limit_signin("nous");
+	limit_reply("account", "{\"error\":\"invalid_token\",\"message\":\"this pass may not read the account\"}");
+	hkLimitsAsk(1);
+	from = G_AI.history_count;
+	hkLimitsSay(&G_AI);
+	ck(!hk_lim_n && G_AI.history_count == from + 1 && strstr(G_AI.history[from], "this pass may not read the account"), "limits: refused, it says why");
+
+	limit_signin("anthropic");
+	free(E.ai_oauth_refresh); E.ai_oauth_refresh = strdup("FAKE-refresh");
+	E.ai_oauth_expires_at = now - 100;
+	limit_reply("token", "{\"access_token\":\"FAKE-renewed\",\"refresh_token\":\"FAKE-refresh2\",\"expires_in\":3600}");
+	limit_reply("usage", "{\"five_hour\":{\"utilization\":31.0,\"resets_at\":\"2030-01-01T00:00:00Z\"},\"seven_day\":{\"utilization\":5,\"resets_at\":null},"
+	            "\"seven_day_opus\":{\"utilization\":88.0,\"resets_at\":null}}");
+	free(E.ai_model); E.ai_model = strdup("claude-sonnet-5-6");
+	hkLimitsAsk(1);
+	a = limit_asked(); m = hkLimMain();
+	ck(strstr(a, "/usage FAKE-renewed") && !strstr(a, "/usage FAKE-pass"), "limits: a Claude pass that ran out is renewed before it asks");
+	ck(limit_pct("5h") == 31 && limit_pct("week") == 5 && m >= 0 && !strcmp(hk_lim[m].name, "5h"), "limits: Claude's 5 hours lead; Opus's week does not, on Sonnet");
+	free(E.ai_model); E.ai_model = strdup("claude-opus-5-6");
+	m = hkLimMain();
+	ck(m >= 0 && !strcmp(hk_lim[m].name, "week opus"), "limits: on Opus it does");
+	free(a);
+
+	limit_signin("chatgpt");
+	limit_reply("usage", "{\"rate_limit\":{\"primary_window\":{\"used_percent\":1,\"limit_window_seconds\":2592000,\"reset_after_seconds\":600},\"secondary_window\":null}}");
+	hkLimitsAsk(1);
+	ck(hk_lim_n == 1 && limit_pct("30d") == 1 && hk_lim[0].reset >= now + 600, "limits: ChatGPT's one window of thirty days");
+
+	limit_signin("github-copilot");
+	free(E.ai_oauth_refresh); E.ai_oauth_refresh = strdup("FAKE-github");
+	limit_reply("user", "{\"quota_reset_date\":\"2030-01-01\",\"quota_snapshots\":{\"chat\":{\"unlimited\": true, \"percent_remaining\":100},\"premium_interactions\":{\"unlimited\":false,\"percent_remaining\":40}}}");
+	hkLimitsAsk(1);
+	ck(hk_lim_n == 1 && limit_pct("premium") == 60 && hk_lim[0].reset == 1893456000L, "limits: Copilot's premium requests, an unlimited chat left out");
+
+	creds_wipe(); hkApplyProviderAlias("openrouter"); E.ai_api_key = strdup("FAKE-key"); hk_lim_who[0] = '\0';
+	limit_reply("key", "{\"data\":{\"limit\":10,\"limit_remaining\":4}}");
+	limit_reply("credits", "{\"data\":{\"total_credits\":20,\"total_usage\":5}}");
+	hkLimitsAsk(1);
+	ck(limit_pct("key limit") == 60 && limit_pct("credit") == 25 && !strcmp(hk_lim_note, "$15.00 left"), "limits: OpenRouter's key limit and what is left");
+	creds_wipe(); hkApplyProviderAlias("deepseek"); E.ai_api_key = strdup("FAKE-key"); hk_lim_who[0] = '\0';
+	limit_reply("balance", "{\"balance_infos\":[{\"currency\":\"USD\",\"total_balance\":\"3.25\"}]}");
+	hkLimitsAsk(1);
+	ck(!hk_lim_n && !strcmp(hk_lim_note, "$3.25 left"), "limits: DeepSeek's balance");
+
+	hkHandleSlash(&G_AI, ":logout");
+	creds_wipe();
+	hk_lim_who[0] = '\0'; hk_lim_n = 0; hk_lim_note[0] = '\0'; hk_lim_hdr = 0;
+	setenv("PATH", path, 1); free(path);
+	if (keep) { setenv("HOME", keep, 1); free(keep); } else unsetenv("HOME");
+	snprintf(cmd, sizeof cmd, "rm -rf %s", limit_dir);
+	if (system(cmd)) {}
+#endif
 }
 
 /* --- a day-old model list comes back at once, and is fetched again behind it (D, 12-21) --- */
@@ -2778,6 +3422,41 @@ static void rc_unified_tests(void) {
 	const char *names[64];
 	int nn = hkThemeNames(names, 64);
 	ck(nn > 2 && !strcmp(names[0], "terminal") && !strcmp(names[nn - 1], "mine"), "custom names come after the presets");
+	/* every theme can be read on a dark ground and on a light one, your own lines on their shade
+	   too, and on the ground it was drawn for it is as drawn: a light theme's text was lost on a
+	   dark terminal, a dark one's on a light (12-23) */
+	{
+		const char **slot[TH_SLOTS] = { &TH_USER, &TH_AI, &TH_SYS, NULL, &TH_TOOL, &TH_OK, &TH_ACCENT, &TH_META, &TH_GHOST };
+		static const double need[TH_SLOTS] = { 4.5, 4.5, 3, 0, 4.5, 4.5, 4.5, 3, 2 };
+		unsigned was = hk_term_bg;
+		int tc = cl_truecolor, weak = 0, moved = 0, homes = 0, loud = 0;
+		cl_truecolor = 1;
+		for (int i = 1; i < TH_PRESET_COUNT; i++) for (int light = 0; light < 2; light++) {
+			unsigned r, g, b;
+			double far[TH_SLOTS] = { 0 };
+			hk_term_bg = light ? 0xfafafa : 0x161616;
+			clBandFrom(hk_term_bg, HK_NO_RGB);
+			clThemeApply(TH_PRESETS[i].name);
+			int home = th_contrast(TH_PRESETS[i].c[TH_I_USER], hk_term_bg) >= 4.5;
+			homes += home;
+			for (int k = 0; k < TH_SLOTS; k++) {
+				unsigned on = hk_term_bg;
+				if (k == TH_I_USER && sscanf(cl_band, "\x1b[48;2;%u;%u;%um", &r, &g, &b) == 3) on = r << 16 | g << 8 | b;
+				if (!slot[k] || sscanf(*slot[k], "\x1b[38;2;%u;%u;%um", &r, &g, &b) != 3) continue;
+				far[k] = th_contrast(r << 16 | g << 8 | b, on);
+				if (home) moved += (r << 16 | g << 8 | b) != TH_PRESETS[i].c[k];
+				else weak += far[k] < need[k];
+			}
+			if (!home) loud += far[TH_I_GHOST] > far[TH_I_META] + 0.2;
+		}
+		hk_term_bg = was; cl_truecolor = tc;
+		clBandFrom(hk_term_bg, hk_term_fg);
+		char m[96];
+		snprintf(m, sizeof m, "every theme reads on the other ground too (%d of its colors do not)", weak);
+		ck(!weak, m);
+		ck(!loud, "a ghost of a word is no louder there than a dim one");
+		ck(!moved && homes == TH_PRESET_COUNT - 1, "and on its own ground it is as drawn");
+	}
 	put(rc, "theme=nosuchtheme\n");
 	clLoadRc();
 	ck(!strcmp(TH_ACTIVE, "terminal"), "an unknown theme falls back to terminal");
@@ -2862,6 +3541,37 @@ static void rc_unified_tests(void) {
 		ck(!hs_remote_auto, "remote off: a device's auto ends with it");
 		E.ai_auto_approve = saved_auto; E.ai_plan_mode = saved_plan; hs_remote = saved_remote;
 	}
+	/* 12-24: one run with --yolo left its folder on auto for every run after it */
+	{
+		int saved_auto = E.ai_auto_approve, saved_plan = E.ai_plan_mode, saved_remote = hs_remote;
+		aiData y;
+		memset(&y, 0, sizeof(y));
+		pthread_mutex_init(&y.lock, NULL);
+		static char *yh[AI_HISTORY_MAX]; static unsigned char yr[AI_HISTORY_MAX];
+		y.history = yh; y.history_role = yr;
+		char ys[PATH_MAX + 16];
+		snprintf(ys, sizeof ys, "%s/yolostate", home);
+		hs_remote = 0; E.ai_auto_approve = 0; E.ai_plan_mode = 0; hk_yolo = 1;
+		hkWriteSessionFile(ys, 1);
+		char *yt = slurp(ys);
+		ck(hkAutoNow(), "--yolo: every tool runs");
+		ckstr(yt, "ai_auto_approve=0", "--yolo: and none of it is saved with the folder"); free(yt);
+		hkHandleSlashCmd(&y, ":auto maybe");
+		ck(hkAutoNow() && !E.ai_auto_approve, "--yolo: a word :auto does not know changes nothing");
+		hkHandleSlashCmd(&y, ":auto");
+		ck(!hkAutoNow() && !E.ai_auto_approve, "--yolo: a bare :auto turns it off");
+		hk_yolo = 1; hkHandleSlashCmd(&y, ":auto off");
+		ck(!hkAutoNow(), "--yolo: so does :auto off");
+		hk_yolo = 1; hkCycleMode();
+		ck(E.ai_plan_mode && !hkAutoNow(), "--yolo: shift+tab goes on from auto, to plan");
+		E.ai_plan_mode = 0; hkHandleSlashCmd(&y, ":auto on");
+		hkWriteSessionFile(ys, 1);
+		yt = slurp(ys);
+		ck(hkAutoNow() && yt && strstr(yt, "ai_auto_approve=1"), ":auto on, set by hand, is still kept for the folder"); free(yt);
+		for (int i = 0; i < y.history_count; i++) free(y.history[i]);
+		remove(ys);
+		hk_yolo = 0; E.ai_auto_approve = saved_auto; E.ai_plan_mode = saved_plan; hs_remote = saved_remote;
+	}
 	ck(hkSlashRefusedRemote(":editor sh -c x") && hkSlashRefusedRemote(":e") && hkSlashRefusedRemote("/e vim"),
 	   "a phone cannot set or open the desk's editor");
 	ck(!hkSlashRefusedRemote(":edit") && !hkSlashRefusedRemote(":name x"), "but :edit and :name still work");
@@ -2871,8 +3581,9 @@ static void rc_unified_tests(void) {
 		ck(hkSlashRefusedRemote(":resume abc123") && hkSlashRefusedRemote(":session new") && hkSlashRefusedRemote(":sessions clear all")
 		   && hkSlashRefusedRemote(":join sho2") && !hkSlashRefusedRemote(":say hi") && !hkSlashRefusedRemote(":agents"),
 		   "remote on: a device cannot switch the terminal's chat, start another or clear the past ones");
-		ck(hkSlashRefusedRemote(":resume abc123") == 2 && hkSlashRefusedRemote(":session new") == 2 && hkSlashRefusedRemote(":auto") == 1,
+		ck(hkSlashRefusedRemote(":resume abc123") == 2 && hkSlashRefusedRemote(":session new") == 2 && hkSlashRefusedRemote(":trust") == 1,
 		   "remote on: and is told so, not that it asked to widen what the agent may do (12-10)");
+		ckstr(hk_refused[hkSlashRefusedRemote(":auto on")], ":mode auto", "remote on: :auto names what a device can do instead (12-23)");
 		ck(!hkSlashRefusedRemote(":session") && !hkSlashRefusedRemote(":sessions") && !hkSlashRefusedRemote(":clear"),
 		   "remote on: but can see this chat, and clear it");
 		hs_attached = 0;
@@ -3444,12 +4155,15 @@ static void catalog_tests(void) {
 		{ "claude-fable-5",  10.0 }, { "claude-fable-5-2", 8.0 },
 		{ "claude-opus-5-5",  4.0 }, { "claude-sonnet-5-5", 2.0 },
 		{ "claude-haiku-5-5", 0.10 }, { "gpt-6-luna", 0.10 },
+		{ "claude-opus-5-6",  4.0 }, { "claude-sonnet-5-6", 2.0 },
+		{ "claude-opus-4-5-20251101", 5.0 }, { "anthropic/claude-opus-4.8", 5.0 },
+		{ "anthropic/claude-opus-5.6", 4.0 }, { "anthropic/claude-haiku-5.5", 0.10 },
 		{ "gpt-6.1-sol", 2.0 }, { "deepseek-flash", 0.15 },
 		{ "grok-4.7", 2.0 }, { "openai/gpt-oss-120b", 0.15 }, { NULL, 0 }
 	};
 	for (int i = 0; price[i].model; i++) {
-		double in = 0, out = 0;
-		hkModelPriceUSDperM(price[i].model, &in, &out);
+		double in = 0, out = 0, back = 0;
+		hkModelPriceUSDperM(price[i].model, 0, &in, &out, &back);
 		if (in != price[i].in) {
 			printf("FAIL price for %s (got %.2f want %.2f)\n", price[i].model, in, price[i].in);
 			fails++;
@@ -3464,6 +4178,7 @@ static void catalog_tests(void) {
 			ckstr(HK_MODEL_SUGG[i].models, "claude-sonnet-5", "Sonnet 5 is in the curated list");
 			ckstr(HK_MODEL_SUGG[i].models, "claude-opus-5-5", "Opus 5.5 is in the curated list");
 			ckstr(HK_MODEL_SUGG[i].models, "claude-haiku-5-5", "Haiku 5.5 is in the curated list");
+			ckstr(HK_MODEL_SUGG[i].models, "claude-opus-5-6, claude-sonnet-5-6", "and 5.6 of both");
 			cknot(HK_MODEL_SUGG[i].models, "-2025", "no date-suffixed ids in the curated list");
 		}
 
@@ -4917,6 +5632,55 @@ static void creds_tests(void) {
 	ck(creds_disk_is("again", "a", NULL) && access(keep_file, F_OK) == 0, "creds v3: a new key, a new file, the old one kept aside");
 	unlink(keep_file);
 
+	/* every sign-in is itself again at the next start. Copilot's was not: it calls itself
+	   github-copilot, its row is copilot, so it was never kept, and the next start (in the
+	   app and on a phone's browser the next line) asked for a key (12-26) */
+	static const char *const sign_ins[][2] = { { "anthropic", "anthropic" }, { "chatgpt", "chatgpt" }, { "nous", "nous" },
+		{ "github-copilot", "copilot" }, { "github-models", "github-models" } };
+	for (size_t i = 0; i < sizeof sign_ins / sizeof *sign_ins; i++) {
+		creds_wipe();
+		unlink(path);
+		hkApplyProviderAlias(sign_ins[i][0]);
+		E.ai_api_key = strdup("FAKE-pass"); E.ai_oauth_refresh = strdup("FAKE-again");
+		E.ai_oauth_provider = strdup(sign_ins[i][0]); E.ai_oauth_expires_at = later;
+		clCredsCaptureCurrent();
+		clCredsSave();
+		int kept_it = creds_disk_is(sign_ins[i][1], "FAKE-pass", "FAKE-again");
+		creds_wipe();
+		clCredsAtStart(NULL);
+		char label[160];
+		snprintf(label, sizeof label, "creds: a %s sign-in is there at the next start, and is still one", sign_ins[i][0]);
+		ck(kept_it && hkOAuthIs(sign_ins[i][0]) && clSameStr(E.ai_api_key, "FAKE-pass") && clSameStr(E.ai_oauth_refresh, "FAKE-again")
+		   && !strcmp(hkProviderLabel(), sign_ins[i][1]), label);
+		/* made anew in another hako, it reaches this one, under its own name too */
+		creds_other(sign_ins[i][1], "FAKE-pass-2", "FAKE-again-2", later);
+		clCredsSync();
+		snprintf(label, sizeof label, "creds: and a %s one made in another hako reaches this one", sign_ins[i][0]);
+		ck(hkOAuthIs(sign_ins[i][0]) && clSameStr(E.ai_api_key, "FAKE-pass-2"), label);
+	}
+	/* and leaving one takes the other's pass along. The old sign-in named the provider, wherever
+	   hako talked to by then, so GitHub's went on to the next one (12-26) */
+	static const char *const leave[][2] = { { "copilot", "nous" }, { "github-models", "nous" }, { "nous", "copilot" }, { "chatgpt", "github-models" } };
+	for (size_t i = 0; i < sizeof leave / sizeof *leave; i++) {
+		creds_wipe();
+		unlink(path);
+		for (size_t k = 0; k < sizeof sign_ins / sizeof *sign_ins; k++) {
+			char pass[64];
+			snprintf(pass, sizeof pass, "FAKE-pass-%s", sign_ins[k][1]);
+			creds_row(sign_ins[k][1], pass, "FAKE-again", later);
+		}
+		clCredsSave();
+		hkApplyProviderAlias(leave[i][0]);
+		clCredsRestoreFor(leave[i][0]);
+		char line[64], want[64], label[160];
+		snprintf(line, sizeof line, ":provider %s", leave[i][1]);
+		hkHandleSlash(&G_AI, line);
+		snprintf(want, sizeof want, "FAKE-pass-%s", leave[i][1]);
+		snprintf(label, sizeof label, "creds: from %s to %s, its own pass goes there", leave[i][0], leave[i][1]);
+		ck(!strcmp(hkProviderLabel(), leave[i][1]) && clSameStr(E.ai_api_key, want), label);
+	}
+	unlink(path);
+
 	/* an older hako (v2 only) moved our v3 file aside and wrote its own: both come back */
 	creds_wipe();
 	creds_row("anthropic", "ak-FAKE", NULL, 0);
@@ -5270,6 +6034,7 @@ int main(int argc, char **argv) {
 	diff_tests();
 	pipe_tests();
 	sse_tests();
+	claude_key_tests();
 	compact_tests();
 	refold_tests();
 	replace_tests();
@@ -5329,6 +6094,9 @@ int main(int argc, char **argv) {
 	media_type_tests();
 	stale_read_tests();
 	models_stale_tests();
+	limits_ask_tests();
+	phone_shell_tests();
+	slow_terminal_tests();
 	sse_longline_tests();
 	catalog_tests();
 	ask_user_tests();
