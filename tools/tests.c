@@ -3292,6 +3292,7 @@ static void models_stale_tests(void) {
 	socklen_t al = sizeof a;
 	if (srv < 0 || bind(srv, (struct sockaddr *)&a, sizeof a) != 0 || listen(srv, 4) != 0
 	    || getsockname(srv, (struct sockaddr *)&a, &al) != 0) { printf("FAIL models listener\n"); fails++; if (srv >= 0) close(srv); return; }
+	fcntl(srv, F_SETFD, FD_CLOEXEC);                   /* not the refresh's: its curl would keep the port open and wait on itself */
 	char ep[64];
 	snprintf(ep, sizeof ep, "http://127.0.0.1:%d/v1", ntohs(a.sin_port));
 	char *saved_ep = E.ai_endpoint, *saved_key = E.ai_api_key, *saved_oauth = E.ai_oauth_provider;
@@ -3319,6 +3320,11 @@ static void models_stale_tests(void) {
 	dt = hk_time_ms() - t0;
 	ck(n == 0 && dt < 2000, "a provider never listed does not wait either: the built-in list stands in");
 	close(srv);                                        /* the refresh behind it ends here */
+	/* and is waited for. Its curl was born just as the next test had its stand-in program open for
+	   writing, kept it open, and Linux runs no such file ("text file busy"): both tries of the
+	   v0.4.10 release fell there on ARM (12-27). macOS has no such rule, so it never showed here */
+	for (int i = 0; i < 1200 && hk_models_bg; i++) usleep(10000);
+	ck(!hk_models_bg, "and the refresh behind it is over once its server is gone");
 	E.ai_endpoint = saved_ep; E.ai_api_key = saved_key; E.ai_oauth_provider = saved_oauth; E.ai_provider_type = saved_type;
 #endif
 }
