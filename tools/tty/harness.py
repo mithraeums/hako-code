@@ -15,7 +15,7 @@ end with 3c/3d/3i. Getting this wrong has produced three false "regressions".
 
 Needs: python3 + `pip install pyte`. Usage: HAKO_BIN=./hako python3 tools/tty/harness.py
 Everything runs under a throwaway HOME in $TMPDIR; your real ~/.hako is untouched."""
-import os, pty, sys, base64, time, select, struct, fcntl, termios, signal, re, json, shutil, tempfile
+import os, pty, subprocess, sys, base64, time, select, struct, fcntl, termios, signal, re, json, shutil, tempfile
 try:
     import pyte
 except ImportError:
@@ -41,7 +41,9 @@ light) echo "The domain/default pair of (kCFPreferencesAnyApplication, AppleInte
 *) exit 127 ;;
 esac
 """)
-os.chmod(os.path.join(LOOKBIN, "defaults"), 0o755)
+def stand_in(path):     # macOS checks a new program at its first start, one after another: not on a test's clock
+    os.chmod(path, 0o755); subprocess.run([path], stdin=subprocess.DEVNULL, capture_output=True, env=dict(os.environ, FAKE_LOOK=LOOK))
+stand_in(os.path.join(LOOKBIN, "defaults"))
 ok = True
 def check(cond, what, dump=None):
     global ok
@@ -342,8 +344,8 @@ r.close()
 fresh(); _ed = os.path.join(WORK, "ed.sh"); open(_ed, "w").write("#!/bin/sh\nstty -a >\"$0.tty\"\nls -l \"$1\" >\"$0.ls\"\nprintf ' and\\n\\tmore\\n' >>\"$1\"\n"); os.chmod(_ed, 0o755)
 os.environ["HAKO_EDITOR"] = _ed
 r = Run(); r.wait_for("Trust this directory", 10); r.send("y\r"); r.wait_for("▶▶", 10)
-r.send("this\x07"); r.pump(1.2)
-check(any("[text #1, 2 lines]" in l for l in r.lines()), "what an editor sends back stands in the field by name too", r)
+r.send("this\x07")
+check(r.wait_for("[text #1, 2 lines]", 10, fatal=False), "what an editor sends back stands in the field by name too", r)
 r.send("\r"); r.wait_for("worked for", 20); settle(r)
 check("[user] this and\n\tmore\n" in asked(), "and goes with its lines")
 _tty = open(_ed + ".tty").read().split()
@@ -793,8 +795,8 @@ r.close()
 os.environ["HAKO_FAKE_DELAY"] = "2"
 r = start(engine="slowhakm.py")
 r.send("first one\r"); r.pump(0.6)
-r.send("second one\r"); r.pump(0.6)
-check(any("1 queued" in l for l in r.lines()), "a queued message shows in the bar", r)
+r.send("second one\r")
+check(r.wait_for("1 queued", 5, fatal=False), "a queued message shows in the bar", r)
 r.wait_for("Here it is", 10); r.pump(0.3)
 saw = any(any("1 queued" in l for l in s) for s in r.snaps[-20:])
 check(saw, "and is still there while the first answer streams")
@@ -808,8 +810,8 @@ del os.environ["HAKO_FAKE_DELAY"]
 os.environ["HAKO_FAKE_DELAY"] = "2"
 r = start()
 r.send("TOOL list it\r"); r.pump(0.6)
-r.send("STEERED tty\x14"); r.pump(0.4)
-check(any("reads that after its current step" in l for l in r.all_lines()), "ctrl+t mid-turn says the turn will read it", r)
+r.send("STEERED tty\x14")
+check(r.wait_for("reads that after its current step", 5, fatal=False), "ctrl+t mid-turn says the turn will read it", r)
 end = time.time() + 15
 while time.time() < end and "(sent while you were working) STEERED tty" not in (open(FAKE_LOG).read() if os.path.exists(FAKE_LOG) else ""):
     r.pump(0.3)
@@ -818,6 +820,18 @@ r.wait_for("Done.", 15); settle(r)
 check(not any("queued" in l for l in r.lines()), "nothing is left queued for after it", r)
 r.close()
 del os.environ["HAKO_FAKE_DELAY"]
+
+# ---- 3m5. a turn stopped with a line queued: that line runs at once, and the stopped turn's
+# end was taken for its own: no key was read until it was over (12-31)
+r = start()
+r.send("BATCH " + json.dumps([["run_shell", {"cmd": "sleep 20"}]]) + "\r"); r.wait_for("run_shell(sleep 20", 20); r.pump(0.3)
+r.send("BATCH " + json.dumps([["run_shell", {"cmd": "sleep 5; echo zwei"}]]) + "\r"); r.wait_for("queued", 10); r.pump(0.2)
+r.send("\x03"); r.wait_for("run_shell(sleep 5", 20); r.pump(0.3)
+r.send("typed meanwhile")
+check(r.wait_for("> typed meanwhile", 3, fatal=False), "a queued line's turn, begun by a stop, shows what is typed during it", r)
+r.send("\x14")
+check(r.wait_for("reads that after its current step", 3, fatal=False), "and takes a line with ctrl+t", r)
+r.wait_for("worked for", 20); r.close()
 
 # ---- 3n. ctrl+o while typing: the pager used to throw the half-typed line away.
 r = start()
@@ -828,6 +842,12 @@ r.send("q"); r.pump(0.8)
 check(any("keep me please" in l for l in r.lines()), "the typed line survives opening and closing the transcript", r)
 r.send(" ok")
 check(r.wait_for("keep me please ok", 5, fatal=False), "and typing continues at its end", r)
+r.send("\x15SAYFIRST please\r"); _up = r.wait_for("look at the files first", 20, fatal=False); r.wait_for("Done. The directory", 20); settle(r); r.pump(1.0)
+_n = lambda: sum("look at the files first" in l for l in r.all_lines())
+_once = _n(); r.send(":theme dark\r"); r.wait_for("theme: dark", 10); r.pump(0.6)
+check(_up and _once == 1 and _n() == 1, "what a model says before its tool call stays when the chat is drawn again (%d, then %d)" % (_once, _n()), r)
+r.send("ONEFRAME please\r"); r.wait_for("f0499", 20, fatal=False); settle(r); r.pump(0.5); _t = " ".join(r.all_lines())
+check(all(_t.count("f%04d" % i) == 1 for i in range(500)), "3,000 bytes in one frame of the engine's are shown, once (%d of 500)" % sum(_t.count("f%04d" % i) == 1 for i in range(500)), r)
 # ---- 3n2. a control key pressed as a reply ends. The terminal went back to its own mode
 # between two reads and ate it: macOS drops ^O, and a busy Mac lost it 29 times in 30
 # (12-23). \x1b[?2004l goes out on every way back, so none may show before the quit. And the
@@ -911,7 +931,7 @@ check(bool(wf) and wf[-1] > last_tool, "and it comes after the turn's tools and 
 r.close()
 os.environ["HAKO_FAKE_DELAY"] = "0"
 r = start()
-r.send("hello there\r"); r.wait_for("Okay, here is", 30); settle(r); r.pump(0.6)
+r.send("hello there\r"); r.wait_for("Okay, here is", 30); r.wait_for("worked for", 20, fatal=False)
 check(any("worked for" in l for l in r.lines()), "a fast turn says how long it took too (it only did over 2 s)", r)
 r.close()
 
@@ -1002,6 +1022,8 @@ check(sum("Done." in l for l in r.all_lines()) > seen and _asks_of("CLAUDEBUSY")
 r.send("CLAUDENOPE\r"); r.wait_for("claude-nope", 10, fatal=False); settle(r); r.pump(1.8)
 check(any("model: claude-nope" in l for l in r.all_lines()) and _asks_of("CLAUDENOPE") == 1, "a request it turns down is not sent twice (%d)" % _asks_of("CLAUDENOPE"), r)
 r.close()
+pp = subprocess.run([HAKO, "-p", "hello there"], stdin=subprocess.DEVNULL, capture_output=True, cwd=PROJ, env=dict(os.environ, HOME=HOME), timeout=30).stdout.decode("utf-8", "replace")
+check("\x1b" not in pp and pp.count("Here is a longer") == 1 and "Done." in pp, "a reply written into a file is plain text, once (%d times, %d escapes)" % (pp.count("Here is a longer"), pp.count("\x1b")))
 # a sign-in its server has ended: said once, with the reason, the dead token not tried again
 os.environ["HAKO_ANTHROPIC_TOKEN_URL"] = "http://127.0.0.1:%d/v1/oauth/token" % APORT
 anth_home(APORT)
@@ -1077,8 +1099,10 @@ def _turn(word):
 _thoughts = lambda q: sum(b.get("type") == "thinking" for m in q["messages"] if isinstance(m["content"], list) for b in m["content"])
 q = _turn("NATIVEWRITE")
 check([_thoughts(x) for x in q] == [1, 2, 3] and os.path.getsize(os.path.join(PROJ, "long.py")) == 4080, "a file is written, each thought so far goes along (%s)" % [_thoughts(x) for x in q], r)
-q = _turn("NATIVELOOK again")
-check([_thoughts(x) for x in q] == [1, 2] and "(wrote 4080 bytes to long.py)" in json.dumps(q[0]), "the next turn goes through at the first asking, without the thoughts from the change on (%s)" % [_thoughts(x) for x in q], r)
+q = _turn("NATIVELOOK again KEPTNOT")
+check([_thoughts(x) for x in q] == [3, 4] and "(wrote 4080 bytes" not in json.dumps(q[0]), "while the provider still has the chat nothing in it is changed (12-30: each trim had it read anew, at full price) (%s)" % [_thoughts(x) for x in q], r)
+q = _turn("NATIVELOOK once more")
+check([_thoughts(x) for x in q] == [1, 2] and "(wrote 4080 bytes to long.py)" in json.dumps(q[0]), "once it has not, the file's text goes, and the next turn goes through at the first asking, without the thoughts from the change on (%s)" % [_thoughts(x) for x in q], r)
 check(all(x.get("cache_control") == {"type": "ephemeral"} for x in _sent()), "every request asks for the chat so far to be kept, not to be paid for again")
 r.send("NATIVECUT\r"); r.wait_for("cut off", 10, fatal=False); settle(r)
 L = r.all_lines()
@@ -1160,7 +1184,8 @@ reqs = [json.loads(l) for l in open(GLOG)]
 post = [q for q in reqs if q["body"]][-1]
 body, hdr = post["body"], {k.lower(): v for k, v in post["headers"].items()}
 check(post["path"].endswith("/backend-api/codex/responses"), "it posts to the Responses endpoint")
-check(body.get("store") is False and body.get("instructions"), "store is false and the system prompt is instructions")
+check(body.get("store") is False and body["input"][0].get("role") == "developer" and "instructions" not in body,
+      "store is false and the prompt comes first in the input, where it is kept")
 check(not any(i.get("role") == "system" for i in body.get("input", [])), "and not a system message in input")
 check(hdr.get("originator") == "hako", "hako names itself as the originator")
 check(hdr.get("chatgpt-account-id") == "acct-123rm-rfx", "the account id comes from the token, shell-safe")
@@ -1206,7 +1231,7 @@ fnreqs = [q["body"] for q in map(json.loads, open(GLOG)) if q["body"]
 t0 = (fnreqs[0].get("tools") or [{}])[0] if fnreqs else {}
 check(t0.get("type") == "function" and t0.get("name") and "function" not in t0 and fnreqs[0].get("tool_choice") == "auto",
       "the tools go in the Responses API's own shape")
-check(fnreqs and "<tool name=" not in fnreqs[0].get("instructions", ""), "and the prompt no longer asks for calls as text")
+check(fnreqs and "<tool name=" not in str(fnreqs[0]["input"][0].get("content", "")), "and the prompt no longer asks for calls as text")
 inp = fnreqs[-1].get("input", []) if fnreqs else []
 fc = [i for i in inp if i.get("type") == "function_call"]
 fo = [i for i in inp if i.get("type") == "function_call_output"]
@@ -1335,7 +1360,7 @@ check(any("Sign in" in l for l in L) and any("ChatGPT" in l and "free or paid" i
 check(not any("OpenRouter" in l for l in L), "with no API-key vendors mixed in", r)
 r.send("\x1b"); r.pump(0.6)
 r.send(":login api\r"); r.pump(0.8); L = r.lines()
-check(any("billed by OpenRouter" in l for l in L) and any("separate from ChatGPT" in l for l in L),
+check(any("billed by OpenRouter" in l for l in L) and any("openai-api" in l and "billed by OpenAI" in l for l in L),
       ":login api lists keys by who bills you", r)
 r.send("\x1b"); r.pump(0.6)
 check(count(r, WORDS) == before, "and both close without a trace", r)
@@ -1903,11 +1928,17 @@ def state_sid():
             m = re.search(r"session_id=(\w+)", open(os.path.join(dp, "state")).read())
             if m: return m.group(1)
     return ""
+def turned(r, secs=40):
+    """This turn is over: one more "worked for" than at the last call. The answer's own words stand there from the turn
+    before, so waiting for them looked while the subagent still ran (12-29)"""
+    was, end = getattr(r, "turns", 0), time.time() + secs
+    while time.time() < end and sum("worked for" in l for l in r.all_lines()) <= was: r.pump(0.1)
+    r.turns = sum("worked for" in l for l in r.all_lines())
 r = start(auto=False)
-r.send("hello\r"); r.wait_for("What next?", 20); settle(r)
+r.send("hello\r"); turned(r); settle(r)
 sid = state_sid()
 r.send("DELEGATE please\r"); asks(r); r.send("\r")
-r.wait_for("Done. The directory", 40); settle(r)
+turned(r); settle(r)
 logs = sess_rows()
 check(any("subagent sho-sub (mithraeum hako-sho, read only" in l and "Okay, here is the list" in l for l in r.all_lines() + logs),
       "delegate runs the task in a subagent and its answer comes back", r)
@@ -1915,7 +1946,7 @@ check(any('"by":"sho-sub"' in x and "SUBTASK what files are here" in x for x in 
       and not any('"by":"sho-sub"' in x and '"content":"hello"' in x for x in logs),
       "the subagent has a chat of its own, named for this hako, and leaves the folder's state alone")
 r.send("DELEGATE NAMED please\r"); asks(r); r.send("\r")
-r.wait_for("Done. The directory", 40); settle(r)
+turned(r); settle(r)
 check(any("sho2 is not a model of this provider" in x and "Okay, here is the list" in x for x in sess_rows()),
       "a hako's name given as the model runs the subagent on this model")
 def state_model():
@@ -1925,20 +1956,20 @@ def state_model():
             if m and m.group(1) != "hako-sho": return m.group(1)
     return "hako-sho"
 r.send("DELEGATE PICKED please\r"); asks(r); r.send("\r")
-r.wait_for("Done. The directory", 40); settle(r)
+turned(r); settle(r)
 check(any("subagent sho-sub (mithraeum hako-koi" in x for x in sess_rows()) and state_model() == "hako-sho",
       "a subagent on another model leaves the saved model alone (%s)" % state_model())
 r.send("DELEGATE WRITE please\r"); asks(r); r.send("\r")
-r.wait_for("Done. The directory", 40); settle(r)
+turned(r); settle(r)
 check(not os.path.exists(os.path.join(PROJ, "sub.txt")) and any("plan mode is on" in x for x in sess_rows()),
       "outside auto mode the subagent changes nothing (it reads only)")
 r.send("DELEGATE TWICE please\r"); asks(r); r.send("\r")
-r.wait_for("Done. The directory", 40); settle(r)
+turned(r); settle(r)
 check(any("cannot start another one" in x for x in sess_rows()), "a subagent cannot start another one")
 r.close()
 os.environ["HAKO_SUB_SECS"] = "3"
 r = start()                                  # auto mode: no approval, and its subagent may write
-r.send("DELEGATE WRITE please\r"); r.wait_for("Done. The directory", 40); settle(r)
+r.send("DELEGATE WRITE please\r"); turned(r); settle(r)
 check(os.path.exists(os.path.join(PROJ, "sub.txt")), "in auto mode the subagent may change files")
 t0 = time.time(); r.send("DELEGATE LONG please\r")
 try: r.wait_for("ran past its time limit", 30)

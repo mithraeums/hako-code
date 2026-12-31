@@ -66,6 +66,13 @@ r=$(up 89d0952c040824e6835f06dc1e8f8df52b06f88df8629b6aa221196ca73d27c0)
 	&& ok "it is unpacked beside the old one, where nobody else can enter, and takes its place" || no "--update: $r, $(tail -1 "$T/up/out"), in $(tail -1 "$T/up/log")"
 
 start
+c=$(curl -s -D "$T/fh" -o "$T/fb" -w '%{http_code}' "$U/frame.html"); n=$(curl -s "$U/api/state" | grep -c '"frame"')
+if grep -q HAKO_WEB_HAVE_FRAME hako_web.h 2>/dev/null; then
+	[ "$c" = 200 ] && [ "$n" = 1 ] && grep -q '^Content-Security-Policy: sandbox allow-scripts; frame-ancestors' "$T/fh" && grep -q hako-frame "$T/fb" \
+		&& ok "a web page of the folder has a frame of its own to run in, shut off" || no "/frame.html: $c, named in state $n times"
+else
+	[ "$c" = 404 ] && [ "$n" = 0 ] && ok "no frame for a web page in this build, and none promised" || no "/frame.html: $c, named in state $n times"
+fi
 # 12-22: a page whose stream broke asks from the last event it had (SSE's Last-Event-ID) and
 # gets only what it missed; the first event says which it gets and how much of it is the past
 from() { curl -s -N --max-time 1 -H "Last-Event-ID: $1" "$U/api/events" >"$T/ev3" 2>/dev/null; sed -n 's/^data: //p' "$T/ev3" | head -1; }
@@ -263,6 +270,10 @@ printf '\211PNG\r\n\032\nrest' >"$T/p/chart.png"; printf 'KEY=FAKE\n' >"$T/p/not
 media() { curl -s -o "$T/m" -w '%{http_code} %{content_type}' -H "$K" "$U/api/media?path=$1"; }
 [ "$(media chart.png)" = "200 image/png" ] && cmp -s "$T/m" "$T/p/chart.png" && ok "a picture in the project comes as it is" || no "the picture did not come: $(media chart.png)"
 case "$(media notes.png) $(media ../out/o.png) $(media "$T/out/o.png") $(media nothing.png)" in *200*) no "media sent what it should not";; *) ok "not a file that only has a picture's name, nor one outside, nor none";; esac
+m=$(curl -s -H "$K" --data-binary "@$T/p/chart.png" "$U/api/image")
+pic() { curl -s -o "$T/m" -w '%{http_code} %{content_type}' -H "$K" "$U/api/media?image=$1"; }
+case "$m" in *'[image #1]'*) [ "$(pic 1)" = "200 image/png" ] && cmp -s "$T/m" "$T/p/chart.png" && ok "a picture of the chat comes by its number" || no "the chat's picture did not come: $(pic 1)";; *) no "no number for the picture: $m";; esac
+case "$(pic 2) $(pic 0) $(pic -1) $(pic ../1) $(pic 1x/../../state)" in *200*text*|*200*octet*) no "a number brought something else";; *) ok "and nothing else does";; esac
 now=$(date +%s); touch -t 202001010000 "$T/p/chart.png"
 case "$(media "chart.png&since=$((now - 60))&until=$now")" in *200*) no "an old picture passed for one just made";; *) touch "$T/p/chart.png"; now=$(date +%s)
 	[ "$(media "chart.png&since=$((now - 60))&until=$now")" = "200 image/png" ] && ok "asked if a turn made it, only when it did" || no "a picture just made was refused";; esac
@@ -272,6 +283,11 @@ case "$(media "chart.png&since=$((now - 60))&until=$now")" in *200*) no "an old 
 printf 'dear Mina\nthe pump is back\n' > "$T/p/letter.md"; printf 'ab\000cd' > "$T/p/blob.md"
 [ "$(media "letter.md&text=1")" = "200 text/plain; charset=utf-8" ] && cmp -s "$T/m" "$T/p/letter.md" && ok "a file of words comes as text when asked for so" || no "the letter did not come: $(media "letter.md&text=1")"
 case "$(media letter.md) $(media "blob.md&text=1") $(media "../out/o.png&text=1") $(media "$T/h/.hako/credentials&text=1")" in *text/plain*) no "text sent what it should not";; *) ok "only when asked, only words, only from the project";; esac
+printf '%%PDF-1.7\n\000\377\376rest' > "$T/p/report.pdf"; : > "$T/p/empty.csv"
+[ "$(media "report.pdf&save=1")" = "200 application/octet-stream" ] && cmp -s "$T/m" "$T/p/report.pdf" && ok "a PDF comes whole when it is to be saved" || no "the PDF did not come: $(media "report.pdf&save=1")"
+[ "$(media "empty.csv&save=1")" = "200 application/octet-stream" ] && [ ! -s "$T/m" ] && ok "so does an empty file" || no "the empty file did not come: $(media "empty.csv&save=1")"
+case "$(media report.pdf) $(media "report.pdf&text=1") $(media "../out/o.png&save=1") $(media "$T/h/.hako/credentials&save=1") $(media "nothing.pdf&save=1") $(media ".&save=1")" in *200*) no "a file came that should not";; *) ok "only when asked, only one that is there, only from the project";; esac
+case "$(curl -s -H "$K" "$U/api/state")" in *'"trusted":1'*) ok "state says that the folder is trusted";; *) no "state does not say whether the folder is trusted";; esac
 # 12-26: a device may begin another session in a folder a terminal shares, and end that one.
 # Not here: nothing is shared by a relay, and this hako is nobody's second
 case "$(curl -s -X POST -H "$K" "$U/api/spawn")$(curl -s -X POST -H "$K" "$U/api/end")" in '{"ok":false}{"ok":false}') ok "no second session where nothing is shared, and no page ends a hako it did not begin";; *) no "spawn or end was taken: $(curl -s -X POST -H "$K" "$U/api/spawn")";; esac

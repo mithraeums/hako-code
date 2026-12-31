@@ -21,6 +21,7 @@ Replies are chosen from the last user message, like fakehakm.py:
                   delta that ends in a backslash on purpose
 With tools in the request's own field (an API key):
   "NATIVELOOK" -> a thought, words, then a list_dir call whose arguments take a second
+  "KEPTNOT" beside it -> the replies say nothing was kept of the prompt
   "NATIVECUT"  -> half an answer, then an error inside the stream
   "NATIVESTALL" -> the reply opens, and nothing comes for 3 s
   "NATIVEBUSY" -> an error inside the stream before the first word, once; then a normal answer
@@ -70,7 +71,7 @@ def thoughts(body):
 
 def used(body):
     """Ten tokens went up. With the chat kept in its cache the API counts that part apart."""
-    return dict({"input_tokens": 3, "cache_creation_input_tokens": 2, "cache_read_input_tokens": 5} if "cache_control" in body
+    return dict({"input_tokens": 3, "cache_creation_input_tokens": 2, "cache_read_input_tokens": 5} if "cache_control" in body and "KEPTNOT" not in json.dumps(body["messages"][-3:])
                 else {"input_tokens": 10}, output_tokens=0)
 
 def chunks(s, n=3):

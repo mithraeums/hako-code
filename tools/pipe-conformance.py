@@ -139,6 +139,17 @@ def main():
     pump(lambda e: e.get("type") == "done" and said("IDLE steer"), 25)
     check(said("IDLE steer"), "a steer with no turn running is a prompt")
 
+    at = len(seen)
+    send({"type": "prompt", "text": "SAYFIRST please"})
+    ev = pump(lambda e: e.get("type") in ("tool_request", "done"), 25) or {}
+    if ev.get("type") == "tool_request":
+        send({"type": "approve", "id": ev["id"], "answer": "y"})
+        pump(lambda e: e.get("type") == "done", 25)
+    said_first = [i for i, e in enumerate(seen[at:]) if e.get("type") == "message" and e.get("role") == "ai" and "look at the files first" in e.get("text", "")]
+    tools = [i for i, e in enumerate(seen[at:]) if e.get("type") in ("tool_request", "tool_start")]
+    check(len(said_first) == 1 and tools and said_first[0] < tools[0] and "tool_call" not in seen[at + said_first[0]]["text"],
+          "what a model says before its tool call comes once, before the tool, without the call (%d times)" % len(said_first))
+
     # 12-22: a reply over 4 KB reached the pane cut: one message, all of it
     send({"type": "prompt", "text": "BIGREPLY please"})
     big = pump(lambda e: e.get("type") == "message" and e.get("role") == "ai" and "Paragraph 001" in e.get("text", ""), 25)
@@ -281,7 +292,7 @@ def main():
 
     # 6. a pasted key (:login in the pane): hako asks with input_request and takes the
     # answer. It printed a raw prompt onto the wire and took the next JSON line as the key
-    send({"type": "slash", "cmd": ":login openai"})
+    send({"type": "slash", "cmd": ":login openai-api"})
     ir = pump(lambda e: e.get("type") == "input_request", 20)
     check(ir is not None, ":login asks for the key with input_request")
     if ir:
@@ -290,7 +301,7 @@ def main():
         saved = pump(lambda e: e.get("type") == "message" and "key saved" in e.get("text", ""), 20)
         check(saved is not None, "the answer is taken as the key")
         st = pump(lambda e: e.get("type") == "state", 10)
-        check(st is not None and st.get("provider") == "openai", "and the provider moves to openai")
+        check(st is not None and st.get("provider") == "openai-api", "and the provider moves to openai-api")
     pump(lambda e: e.get("type") == "done", 10)
     check(not raw, "every line on the wire is JSON (%s)" % (raw[:2] or "none other"))
 

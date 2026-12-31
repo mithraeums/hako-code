@@ -116,8 +116,9 @@ class H(BaseHTTPRequestHandler):
         self.log_req(body)
         if not self.path.endswith("/responses"):
             self.send_response(404); self.end_headers(); return
-        if body.get("store") is not False or "instructions" not in body:
-            out = json.dumps({"detail": "Store must be false and instructions are required"}).encode()
+        first = (body.get("input") or [{}])[0]
+        if body.get("store") is not False or first.get("role") != "developer":
+            out = json.dumps({"detail": "Store must be false and the prompt comes first"}).encode()
             self.send_response(400)
             self.send_header("Content-Length", str(len(out)))
             self.end_headers()
