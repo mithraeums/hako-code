@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako-code/releases"><img src="https://img.shields.io/badge/version-v0.4.10-ece7da?style=flat-square&labelColor=14130f" alt="v0.4.10"/></a>
+  <a href="https://github.com/mithraeums/hako-code/releases"><img src="https://img.shields.io/badge/version-v0.4.11-ece7da?style=flat-square&labelColor=14130f" alt="v0.4.11"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/C99-single%20file-ece7da?style=flat-square&labelColor=14130f" alt="C99 single file"/>
   <img src="https://img.shields.io/badge/providers-14-ece7da?style=flat-square&labelColor=14130f" alt="14 providers"/>
@@ -103,13 +103,13 @@ being small enough to live anywhere is the whole point.
   models speak their native Qwen `<tool_call>` dialect, and the harness repairs the
   shapes they get wrong. (ollama is also supported as a *separate* optional
   provider, `:login ollama`, for non-hako models.)
-- **14 cloud providers when you want them.** Anthropic native (SSE + OAuth via Claude Pro/Max), ChatGPT sign-in (any ChatGPT plan, free included), OpenAI function-calling, GitHub Copilot, GitHub Models (free), OpenRouter (PKCE), Nous Portal (device code), and OpenAI-compat aliases for Gemini, Groq, Cerebras, DeepSeek, Mistral, Together, Fireworks, xAI/Grok, custom. Bare `:login` is a menu: sign-ins first, API keys one level down in `:login api`; `:login <name>` goes straight there.
+- **14 cloud providers when you want them.** Anthropic native (SSE + OAuth via Claude Pro/Max), ChatGPT sign-in (any ChatGPT plan, free included), OpenAI function-calling, GitHub Copilot, GitHub Models (free), OpenRouter (PKCE), Nous Portal (device code), and OpenAI-compat aliases for Gemini, Groq, Cerebras, DeepSeek, Mistral, Together, Fireworks, xAI/Grok, custom. Bare `:login` is a menu: sign-ins first, API keys one level down in `:login api`; `:login <name>` goes straight there. A plain name is a sign-in (`anthropic`, `openai`, `nous`), the same name with `-api` is a key, and you can have both.
 - **An input bar that stays out of the way.** Drawn in the normal flow of the terminal (no absolute cursor moves, no scroll region), so a resize or a phone keyboard reflows cleanly. Keep typing while the model works: enter queues a line for when the turn ends, `ctrl+t` puts it into the turn that is running, read after the step it is on. History, `^R` search, kill-word, bracketed paste, `ctrl+g` to finish the line in `$EDITOR`, `ctrl+o` for the whole transcript in a pager, `ctrl+v` to paste an image (or drop its file in) for any provider that can see one.
 - **Your terminal's colors by default, the suite's themes when you want them.** `theme=terminal` uses the profile's own 16 colors; `:theme <name>` swaps to one of the shared presets or a custom `theme.<name>.<slot>` theme from the rc, and bare `:theme` opens a picker that recolors as you move (enter keeps it, esc puts the old one back, and it fits even a phone-sized window). The pick is written to the rc, so hake and the studio see it too. One made for the other kind of terminal, washi on a dark one or dracula on a light one, is brought to where it can be read. Truecolor where supported, 256-color fallback otherwise.
 - **HAKO.md project context.** Per-project `<cwd>/.hako/HAKO.md` is auto-loaded into the system prompt, the CLAUDE.md equivalent for hako-code. Binary-safe + size-capped (200KB).
 - **Trust-gated tools.** `read_file`, `list_dir`, `grep`, `glob`, `write_file`, `edit_file` (str_replace), `edit_lines` (line range), `run_shell` (120s, up to 600 per call), `web_fetch`, `read_skill`, `delegate` (a subagent with its own context: it reads only unless you are in auto mode, cannot start another, and stops after 10 minutes). Per-call `[y]/[n]/[a]` approval, and writes show a diff of what they are about to change before you answer. Untrusted dir = all tools refused; `:trust` once per project.
 - **Persistent sessions + [Agent Skills](https://agentskills.io).** Per-cwd session id, 7-day resume, append-only JSONL history. Skills follow the open standard (a folder, a `SKILL.md` with `name` and `description`, loaded by progressive disclosure), so a skill written for any compatible agent works here. Read from `./.hako/skills`, `./.claude/skills`, `./.agents/skills`, `~/.hako/skills`, `~/.claude/skills` and `~/.agents/skills`, nearest first; a skill in two places loads once. Install a whole repository of them with `:skill install owner/repo`.
-- **Drop-in in a repo you already set up.** `AGENTS.md` or `CLAUDE.md` in the working directory is read as project context (after `.hako/HAKO.md`), and skills already sitting in `.claude/skills` are picked up as-is. Nothing to duplicate, nothing to migrate.
+- **Drop-in in a repo you already set up.** `AGENTS.md`, `CLAUDE.md` or `.claude/CLAUDE.md` in the working directory is read as project context, the first of them that is there, along with `.hako/HAKO.md` if you keep one, and skills already sitting in `.claude/skills` are picked up as-is. Nothing to duplicate, nothing to migrate.
 - **Several models on one chat.** Run hako in two panes, `:join` the second to the first's chat, and each keeps its own model: `@name <text>` asks another (`@` completes the live ones), a line without `@` goes to your own unless `:route <name>` sends it elsewhere, and each model hears what the others said, as it is said. A model writes to another the same way, with a line that starts with `@name`, and three models in a row hand it back to you. Memory notes say which one saved them, a hako never writes over a file another changed since it read it, and `:say` is for the people on the chat, not the models (a linked studio page shows it as chat, and tells the hakos apart).
 - **In a browser, and on your phone.** `hako --serve` opens [hako studio](https://github.com/mithraeums/hako-studio), the same agent in a page the binary carries. `:remote on` *(invite beta)* shares the session you are in: sign in at hako.mithraeum.studio on any device and you are in the same chat as the terminal, every byte sealed on your own devices. Every tool asks until one side picks auto, and either side can answer. From the phone you can begin another session beside it, in the same folder; `:remote off` ends both.
 - **Shows in Rex.** The pane says whether hako is working, waiting on you (an approval or a question) or done, from the same terminal report Claude Code sends (OSC 7501). Sent only where the terminal reads it; `HAKO_STATUS=1` or `0` forces it.
@@ -118,8 +118,8 @@ being small enough to live anywhere is the whole point.
 - **Asks when it should.** `ask_user` puts a real choice in front of you, rendered through the same arrow-key picker as `:model` and `:theme`. Tool approvals use it too.
 - **Self-update.** `hako --update` pulls the latest GitHub release, verifies sha256, atomically replaces the binary. No reinstall, no rebuild.
 - **Streaming everywhere.** Anthropic SSE, every OpenAI-compatible provider and the local engine stream live tokens, including through tool calls. The spinner names the tool in flight (`reading main.c`); `anim_style=` picks one of eight.
-- **Context that does not run out.** Token accounting per provider, and at 70% of the window the middle of the conversation folds into a digest while the opening request and recent turns stay verbatim. `:compact` to force it, `:usage` to see it.
-- **Knows what is left.** A Claude or ChatGPT plan's 5 hour and weekly windows, Nous Portal's day, week and month, Copilot's premium requests, an API key's rate ceilings, a prepaid balance: read from each reply and the provider's usage endpoint. `:usage` lists them; `:usage bar` keeps the fullest in the bar, the way studio's ring does.
+- **Long sessions on few tokens.** The chat goes up so that the provider reads it back from its cache: in a session of 25 turns 96% of it was. At about 90,000 tokens the model sums up the older part itself, and your own lines, the request it is working on and the latest steps stay word for word. `:compact` does it now, `:usage` shows it, `context_window=` sets another size.
+- **Knows what is left.** A Claude or ChatGPT plan's 5 hour and weekly windows, Nous Portal's day, week and month, Copilot's premium requests, an API key's rate ceilings, a prepaid balance: read from each reply and the provider's usage endpoint. ChatGPT's count down, as OpenAI shows them, the others up. `:usage` lists them; `:usage bar` keeps the fullest in the bar, the way studio's ring does.
 - **Skills as modes.** Skills load as one-line descriptions and fetch their body on demand, so installing ten costs almost nothing. `:use <skill>` promotes one to a mode: its full instructions go into every reply until `:use none`, and it survives a restart.
 
 <p align="center"><sub><b>—— III ——</b></sub></p>
@@ -293,10 +293,10 @@ editor=vim                   # for ctrl+g; else $EDITOR
 shell_timeout=120            # run_shell deadline in seconds (max 600)
 remote_idle=0                # minutes with no device before remote turns off; 0 = never (the default for :remote on, 120 for --serve --token)
 usage_bar=1                  # the plan's fullest limit in the bar (5h 31%), and in hake's code pane; :usage bar toggles it
-ai_max_tokens=4096
+ai_max_tokens=0              # the most one reply may take, its thinking counted in (0 = what suits the model)
 ai_stream=1
 prompt_cache=1               # Anthropic prompt caching
-context_window=0             # override the model's window (0 = from the catalog)
+context_window=0             # tokens a chat may fill before it is summed up at 70% (0 = the model's window, 128000 at most)
 ```
 
 A key set here beats a stale value in `~/.hako/state`; a project's own saved state still
@@ -304,13 +304,13 @@ wins inside that project.
 
 **Three auth paths:**
 
-- **OAuth (subscription / account-bound):** `:login anthropic` (Claude Pro/Max), `:login copilot` (GitHub Copilot Pro/Business), `:login github-models` (free for any GitHub user), `:login openrouter` (PKCE, auto-issue an OR API key), `:login nous` (Nous Portal, device code). Inference bills against your subscription where applicable; no per-token API key needed.
-- **API-key paste:** `:login openai`, `:login gemini`, `:login groq`, `:login cerebras`, `:login deepseek`, `:login mistral`, `:login together`, `:login fireworks`, `:login xai`, `:login anthropic-api`, `:login openrouter-api`, `:login nous-api`, `:login custom`. Opens provider console in your browser, prompts with input hidden, persists into the cred store.
+- **OAuth (subscription / account-bound):** `:login anthropic` (Claude Pro/Max), `:login openai` (ChatGPT, free or paid), `:login copilot` (GitHub Copilot Pro/Business), `:login github-models` (free for any GitHub user), `:login openrouter` (PKCE, auto-issue an OR API key), `:login nous` (Nous Portal, device code). Inference bills against your subscription where applicable; no per-token API key needed.
+- **API-key paste:** `:login anthropic-api`, `:login openai-api`, `:login nous-api`, `:login gemini`, `:login groq`, `:login cerebras`, `:login deepseek`, `:login mistral`, `:login together`, `:login fireworks`, `:login xai`, `:login openrouter-api`, `:login custom`. Opens provider console in your browser, prompts with input hidden, persists into the cred store.
 - **Local:** hako's own models need no login: `hakm pull hako-sho`, then `:provider mithraeum`. Ollama works too: `:login ollama` (ensure `ollama serve` is running) or `:login ollamacloud` (paste an Ollama key).
 
-Run `:providers` for the full grouped list with `◎` (active) and `*` (saved login) markers. `:models` lists the active provider's live catalog (its own listing endpoint, cached 24h, `:models refresh` refetches; installed `.mlf2` weights for **mithraeum**), falling back to a built-in list when offline. Bare `:model` opens the picker, where `/` filters as you type. `:accounts` lists saved logins; `:logout [<provider>]` wipes one. Mid-chat `:provider X` swaps secrets and flattens wire-format-specific message bodies so the conversation survives.
+Run `:providers` for the full list, which says what is signed in and which keys are saved. `:models` lists the active provider's live catalog (its own listing endpoint, cached 24h, `:models refresh` refetches; installed `.mlf2` weights for **mithraeum**), falling back to a built-in list when offline. Bare `:model` opens the picker, where `/` filters as you type. `:accounts` lists saved logins; `:logout [<provider>]` wipes one, the sign-in or the key (`:logout nous-api`). Mid-chat `:provider X` swaps secrets and flattens wire-format-specific message bodies so the conversation survives.
 
-Resolution order: `HAKO_API_KEY` env → `<PROVIDER>_API_KEY` env → `~/.hako/credentials` (per provider). Legacy `CLAW_*` / `HAKOC_*` env names are read as fallback with a one-shot deprecation warning.
+Resolution order: `HAKO_API_KEY` env → `<PROVIDER>_API_KEY` env (for that provider only) → `~/.hako/credentials` (per provider). Legacy `CLAW_*` / `HAKOC_*` env names are read as fallback with a one-shot deprecation warning.
 
 First run in any directory asks for trust. Untrusted = no tool access at all.
 
@@ -319,7 +319,7 @@ First run in any directory asks for trust. Untrusted = no tool access at all.
 | Provider          | id (`:provider <id>`)            | Auth          | Cost     | Wire format       | Notes                                        |
 |---                |---                               |---            |---       |---                |---                                           |
 | Anthropic         | `anthropic` · `claude`           | OAuth         | sub      | native + SSE      | Claude Pro/Max subscription; live-tested     |
-| ChatGPT           | `chatgpt` · `codex`              | OAuth         | sub      | OpenAI Responses  | any ChatGPT plan, free too; device sign-in   |
+| ChatGPT           | `openai` · `chatgpt` · `codex`   | OAuth         | sub      | OpenAI Responses  | any ChatGPT plan, free too; device sign-in   |
 | Anthropic API     | `anthropic-api` · `claude-api`   | paste         | $/tok    | native + SSE      | regular API key, separate from sub           |
 | GitHub Copilot    | `copilot` · `github-copilot`    | OAuth         | sub      | OpenAI-compat     | Copilot Pro/Business; device flow            |
 | GitHub Models     | `github-models` · `ghmodels`    | OAuth         | free     | OpenAI-compat     | rate-limited; any GH account                 |
@@ -327,7 +327,7 @@ First run in any directory asks for trust. Untrusted = no tool access at all.
 | OpenRouter API    | `openrouter-api`                 | paste         | $/tok    | OpenAI-compat     | paste existing key                           |
 | Nous Portal       | `nous`                           | device code   | $/tok    | OpenAI-compat     | many vendors' models; public catalog         |
 | Nous Portal API   | `nous-api`                       | paste         | $/tok    | OpenAI-compat     | paste a key from portal.nousresearch.com     |
-| OpenAI            | `openai` · `gpt`                 | paste         | $/tok    | function-calling  |                                              |
+| OpenAI API        | `openai-api`                     | paste         | $/tok    | function-calling  | regular API key, separate from ChatGPT       |
 | Gemini            | `gemini` · `google`              | paste         | free/$   | OpenAI-compat     | generous free tier on AI Studio              |
 | Groq              | `groq`                           | paste         | free     | OpenAI-compat     | fast open-weight hosting (gpt-oss, Llama)    |
 | Cerebras          | `cerebras`                       | paste         | free     | OpenAI-compat     | ultra-fast inference                         |
@@ -340,7 +340,7 @@ First run in any directory asks for trust. Untrusted = no tool access at all.
 | Ollama Cloud      | `ollamacloud` · `ocloud`         | paste         | $/tok    | native            | ollama.com hosted                            |
 | custom            | `custom`                         | paste         | depends  | OpenAI-compat     | set `ai_endpoint` in `.hakorc`              |
 
-*Three wire formats (native Anthropic, native Ollama, OpenAI-compat).  Quickest paths: (a) **Claude Pro/Max** → `:login anthropic`. (b) **ChatGPT** (free or paid) → `:login chatgpt`. (c) **Copilot Pro** → `:login copilot`. (d) **Free, no card** → `:login github-models`, `:login gemini`, `:login groq`, or `:login ollama`. (e) **Pay-as-you-go** → any paste row.*
+*Three wire formats (native Anthropic, native Ollama, OpenAI-compat).  Quickest paths: (a) **Claude Pro/Max** → `:login anthropic`. (b) **ChatGPT** (free or paid) → `:login openai`. (c) **Copilot Pro** → `:login copilot`. (d) **Free, no card** → `:login github-models`, `:login gemini`, `:login groq`, or `:login ollama`. (e) **Pay-as-you-go** → any paste row.*
 
 ### Tool modes
 
@@ -392,7 +392,22 @@ Browse the catalog: [mithraeums/skills](https://github.com/mithraeums/skills).
 
 ## Change Log
 
-### Latest: v0.4.10
+### Latest: v0.4.11
+
+- **One folder's address stays out of the next.** With ChatGPT, Nous Portal, OpenRouter or another router used last in one folder, a folder on Claude or on OpenAI took over that address, and sent its key and your message there. The address goes with its provider now, and a Claude folder that saved the wrong one is put right when you open it. In an OpenAI folder that did, say `:provider openai` once. If you use more than one provider, a new key for Claude or OpenAI is the safe choice.
+- **An exported key goes to its own provider only.** With `OPENAI_API_KEY` and `GROQ_API_KEY` both set, OpenAI got Groq's. A first start with one key opens on that key's provider, and an exported OpenAI key leaves your ChatGPT, Nous Portal or Copilot sign-in alone.
+
+- **Long sessions for a fifth of the cost.** The whole chat is read back from the provider's cache, with Claude, ChatGPT, OpenAI, Nous Portal and OpenRouter: 96% of it in a session of 25 turns. Nous Portal went from $15.63 to $3.08 there, Claude with a key from $12.86 to $2.92.
+- **A summary worth going on with.** At about 90,000 tokens, or with `:compact`, the model at work sums up the older part of the chat. Your own lines, the request it is on and the latest steps stay word for word.
+- **Names that say what they are.** `:login openai` is ChatGPT and `:login openai-api` the key, as with `anthropic` and `nous`, and you can have both. The names from before still work.
+- **What is left of your plan.** ChatGPT's windows say what is left, as OpenAI shows them. The model lists and prices are this December's.
+- **Pictures from tools.** The model sees a picture that a tool returns or that it opens itself.
+- **Links to click.** Web addresses and files in a reply are links in Rex, iTerm2, kitty, WezTerm and Ghostty.
+- **Your project's notes are read.** `:trust` used to put an empty `.hako/HAKO.md` before the folder's `AGENTS.md` or `CLAUDE.md`. That is gone, `.claude/CLAUDE.md` is read too, and a `.hako/HAKO.md` of your own is read with them, not in their place.
+- **What you type shows.** Stop a turn with a line queued, and in the turn that followed nothing you typed was on the screen until it was over.
+- **`:clear` clears.** It begins a new chat, and `:sessions` keeps the old one. The next start used to bring all of it back.
+
+### v0.4.10
 
 - **Your keys stay yours.** What you type or paste while hako works goes to your message. A question that opened meanwhile used to take it as its answer, and an enter on its way allowed the call.
 - **`--yolo` for one run.** It used to stay on for the folder. Now only what you choose by hand is remembered.

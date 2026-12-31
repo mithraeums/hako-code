@@ -99,6 +99,7 @@ studio:
 	@git -C $(STUDIO_DIR) cat-file -e "$(TAG):index.html" 2>/dev/null || { echo "no $(TAG) in $(STUDIO_DIR): tag hako-studio first"; exit 1; }
 	@t=$$(mktemp -d "$${TMPDIR:-/tmp}/hako-studio.XXXXXX") || exit 1; \
 	for f in index.html icon-180.png tools/embed.sh; do git -C $(STUDIO_DIR) show "$(TAG):$$f" > "$$t/$${f##*/}" || { rm -rf "$$t"; exit 1; }; done; \
+	git -C $(STUDIO_DIR) show "$(TAG):tools/frame.html" > "$$t/frame.html" 2>/dev/null || rm -f "$$t/frame.html"; \
 	sh "$$t/embed.sh" "$$t/index.html" "$$t/web.h" "$$t/icon-180.png" >/dev/null && \
 	awk -v tag="$(TAG)" 'NR == 2 { sub(/, [0-9-]+ \*\//, ", hako-studio " tag " */"); print; print "#define HAKO_WEB_STUDIO \"" tag "\""; next } { print }' "$$t/web.h" > hako_web.h; \
 	s=$$?; rm -rf "$$t"; [ $$s = 0 ] && echo "hako_web.h: the page of hako-studio $(TAG)"

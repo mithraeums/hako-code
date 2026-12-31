@@ -113,7 +113,6 @@ static void run_one(const char *s, size_t len) {
 	(void)hkExtractJsonInt(s, "index");
 	free(hkJsonUnescape(s, (int)len));
 	free(hkJsonUnquote(s));
-	free(hkExtractContentArray(s));
 	free(hkExtractRawJsonArray(s, "content"));
 	(void)hkHasToolBlock(s);
 	free(hkRepairOrphanToolClose(s));
@@ -132,7 +131,7 @@ static void run_one(const char *s, size_t len) {
 	char o[128], rp[128], pa[256]; (void)hkParseRepoSpec(s, o, sizeof(o), rp, sizeof(rp), pa, sizeof(pa));
 	char models[16][96]; (void)hkParseModelList(s, models, 16);
 	{ char out[512]; clRenderMarkdownInline(s, out, sizeof(out)); }
-	{ int n = 0; char **v = hkJsonArrayObjects(s, &n); for (int i = 0; i < n; i++) free(v[i]); free(v); }
+	{ const char *p = s; for (char *o; (o = hkJsonArrayTake(&p)) != NULL; ) free(o); }
 	{ int n = 0; char **v = hkJsonStringArray(s, &n); for (int i = 0; i < n; i++) free(v[i]); free(v); }
 	{ char **k = NULL, **v = NULL; int n = hkJsonObjectEntries(s, &k, &v);
 	  for (int i = 0; i < n; i++) { free(k[i]); free(v[i]); } free(k); free(v); }
@@ -144,7 +143,7 @@ static void run_one(const char *s, size_t len) {
 		if (n >= sizeof(line)) n = sizeof(line) - 1; memcpy(line, p, n); line[n] = '\0';
 		free(hkSseFeed(&a, line)); p += n; if (*p == '\n') p++; else if (!e) break; }
 	  char *body = hkSseFinish(&a);
-	  if (body) { free(hkExtractContentArray(body)); free(hkExtractRawJsonArray(body, "content")); }
+	  if (body) { free(hkExtractRawJsonArray(body, "content")); }
 	  free(body); hkSseFree(&a); }
 	{ char *eng = NULL; free(hkHakmReply(s, &eng)); free(eng); free(hkHakmReply(s, NULL)); }
 	free(hkResponsesItems("assistant", s));

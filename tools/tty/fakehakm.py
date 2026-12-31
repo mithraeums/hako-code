@@ -6,6 +6,8 @@ no weights, no model and no GPU. The reply is chosen by the LAST user message:
   "DELEGATE"    -> a delegate call (NAMED: a hako's name as its model, PICKED: another model, WRITE: its task writes a file, TWICE: it delegates again,
                    LONG: its task is SLOW); "SUBWRITE" -> a write_file call
   "TWOTOOLS"    -> two tool calls in one reply (tests the approval handover)
+  "ONEFRAME"    -> 3,000 bytes in one T frame
+  "SAYFIRST"    -> a sentence, then a list_dir call under it
   "ASK"         -> an ask_user question with two options
   "SLOW"        -> the same short answer after 30 s (a cold local model)
   "ECHO"        -> a reply that repeats an <observation> before its sentence (small models do)
@@ -88,6 +90,10 @@ def reply_for(last, system=""):
         # handover used to race and hang the turn
         return ('<tool_call>{"name": "list_dir", "arguments": {"path": "."}}</tool_call>\n'
                 '<tool_call>{"name": "read_file", "arguments": {"path": "alpha.txt"}}</tool_call>')
+    if "ONEFRAME" in last:
+        return " ".join("f%04d" % i for i in range(500))
+    if "SAYFIRST" in last:
+        return 'I look at the files first.\n<tool_call>{"name": "list_dir", "arguments": {"path": "."}}</tool_call>'
     if "ASK" in last:
         return ('<tool_call>{"name": "ask_user", "arguments": {"question": "which one?", '
                 '"options": "red\\nblue"}}</tool_call>')
@@ -143,7 +149,9 @@ while True:
     rep = reply_for(last, system)
     drip = 0.4 if "DRIP" in last else 0.001 if "BIG" in last or "WORDS" in last else 0.03
     if int(stream):
-        for line in rep.split("\n"):
+        if "ONEFRAME" in last: b = rep.encode(); out.write(f"T {len(b)}\n".encode() + b); out.flush()
+        else:
+         for line in rep.split("\n"):
             for i in range(0, max(len(line), 1), 3):
                 b = line[i:i+3].encode()
                 out.write(f"T {len(b)}\n".encode() + b); out.flush(); time.sleep(drip)

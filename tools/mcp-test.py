@@ -77,13 +77,23 @@ class Pane:
 
 class Model(http.server.BaseHTTPRequestHandler):
     """a model at an address of its own, as the cloud ones are: says "noted", keeps what it was sent.
-    Asked for TEXTCALL it writes a server's tool as text"""
-    asked = []
+    Asked for TEXTCALL it writes a server's tool as text, for PICCALL it calls photo, and once blind it
+    refuses a request with a picture in it, as a model without eyes does"""
+    asked, blind = [], False
     def log_message(self, *a): pass
     def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b'{"data":[{"id":"fake"}]}')
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
         Model.asked.append((time.time(), body))
+        if Model.blind and '"image_url"' in json.dumps(body["messages"]):
+            out = b'{"error":{"message":"This model does not support image input","type":"invalid_request_error"}}'
+            self.send_response(400); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(out))); self.end_headers()
+            self.wfile.write(out); return
+        if "PICCALL" in str(body["messages"][-1]["content"]):
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            call = {"index": 0, "id": "call_1", "type": "function", "function": {"name": "mcp__one__photo", "arguments": "{}"}}
+            self.wfile.write(b'data: %s\n\ndata: %s\n\ndata: [DONE]\n\n' % (json.dumps({"choices": [{"delta": {"tool_calls": [call]}}]}).encode(),
+                             json.dumps({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}).encode())); return
         say = '<tool name="mcp__one__echo">\n{"text": "asked in words"}\n</tool>' if "TEXTCALL" in str(body["messages"][-1]["content"]) else "noted"
         self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
         self.wfile.write(b'data: %s\n\ndata: [DONE]\n\n' % json.dumps({"choices": [{"delta": {"content": say}}]}).encode())
@@ -233,6 +243,24 @@ def main():
     e.slash(":mcp reload"); e.send({"type": "prompt", "text": "again"}); e.wait("done")
     check('"name": "mcp__two__' in told() and '"name": "mcp__one__' not in told(), "other servers after :mcp reload: the model is told of theirs, and of the old ones no more")
     e.close()
+
+    f = Pane("pic", {"one": srv()}, auto=1, rc=rc)
+    n = len(Model.asked)
+    f.send({"type": "prompt", "text": "PICCALL"}); f.wait("done")
+    sent = Model.asked[-1][1]["messages"]; tail = sent[-2:]
+    url = next((c["image_url"]["url"] for c in tail[-1]["content"] if c.get("type") == "image_url"), "") if isinstance(tail[-1]["content"], list) else ""
+    check(len(Model.asked) == n + 2 and tail[0]["role"] == "tool" and "[image #1] (image/png, 219 KB)" in tail[0]["content"], "a tool's picture is named in its answer (%r)" % str(tail[0]["content"])[:80])
+    check(tail[-1]["role"] == "user" and url.startswith("data:image/png;base64,iVBOR") and len(url) > 290000, "and the model gets it, right after (%d characters)" % len(url))
+    shown = " ".join(ev.get("text", "") for ev in f.seen if ev["type"] == "tool_result")
+    check("[image #1]" in shown, "a page is told which picture it is (%r)" % shown[:60])
+    Model.blind = True; n = len(Model.asked)
+    f.send({"type": "prompt", "text": "and now?"}); f.wait("done")
+    said = " ".join(e.get("text", "") for e in f.seen)
+    check(len(Model.asked) == n + 2 and "image_url" not in json.dumps(Model.asked[-1][1]["messages"]) and "did not take the picture" in said and "noted" in said,
+          "a model that refuses pictures is asked again with the words (%d requests)" % (len(Model.asked) - n))
+    f.send({"type": "prompt", "text": "PICCALL"}); f.wait("done")
+    check("Only its text can be read here" in str(Model.asked[-1][1]["messages"][-1]["content"]), "and from then on gets no more of them")
+    Model.blind = False; f.close()
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     shutil.rmtree(WORK, ignore_errors=True)

@@ -382,9 +382,9 @@ static void pipe_tests(void) {
 	/* the same turn for ChatGPT's Responses API (12-03: GPT stopped after every
 	   step while its tools went as text): a function_call per call, each answered
 	   by a function_call_output with its call_id, the arguments as they came */
-	aiPushMessageBody(&fd, "assistant", "\"content\":\"Reading it now.\",\"tool_calls\":[{\"id\":\"c9\","
-		"\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a\\\\\\\"b\\\"}\"}}]");
-	aiPushMessageBody(&fd, "tool", "\"tool_call_id\":\"c9\",\"content\":\"line1\\nline2\"");
+	aiPushMessageRaw(&fd, "assistant", "\"content\":\"Reading it now.\",\"tool_calls\":[{\"id\":\"c9\","
+		"\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a\\\\\\\"b\\\"}\"}}]", 2);
+	aiPushMessageRaw(&fd, "tool", "\"tool_call_id\":\"c9\",\"content\":\"line1\\nline2\"", 2);
 	wire = aiBuildMessagesJson(&fd, 1, 0);
 	ck(wire && hkJsonSkip(wire, 0) && !*hkJsonSkip(wire, 0), "the Responses input built from them is valid JSON");
 	cknot(wire, "\"tool_calls\"", "no chat-completions tool_calls in the Responses input");
@@ -477,7 +477,7 @@ static void pipe_tests(void) {
 		clInitAI(&sd);
 		int pm = E.pipe_mode; E.pipe_mode = 0;
 		hkSteerOpen();
-		aiPushMessageRaw(&sd, "user", "[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]");
+		aiPushMessageRaw(&sd, "user", "[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]", 1);
 		ck(hkSteerPush("use \"tabs\"") && hkSteerPush("and test it"), "an open turn takes steers");
 		hkSteerInto(&sd);
 		const char *c = sd.messages[0].content;
@@ -490,7 +490,7 @@ static void pipe_tests(void) {
 		hkSteerInto(&sd);
 		ck(sd.message_count == 2 && !strcmp(sd.messages[1].content, "<observation>done</observation>\n\n(sent while you were working) PROSE"),
 		   "a prose round's results get it on the end");
-		aiPushMessageBody(&sd, "tool", "\"tool_call_id\":\"c1\",\"content\":\"ok\"");
+		aiPushMessageRaw(&sd, "tool", "\"tool_call_id\":\"c1\",\"content\":\"ok\"", 2);
 		hkSteerPush("OPENAI");
 		hkSteerInto(&sd);
 		ck(sd.message_count == 4 && !strcmp(sd.messages[3].role, "user") && !strcmp(sd.messages[3].content, "(sent while you were working) OPENAI"),
@@ -616,7 +616,7 @@ static void sse_tests(void) {
 	ck(writing == 7, "claude's events: a call being written is known");
 	body = hkSseFinish(&a);
 	ck(body && hkJsonObjectOk(body), "claude's events: the body put back together is valid JSON");
-	char *arr = hkExtractContentArray(body);
+	char *arr = hkExtractRawJsonArray(body, "content");
 	ck(arr && !strcmp(arr, "[{\"type\":\"thinking\",\"thinking\":\"they said \\\"go\\\", so go\",\"signature\":\"FAKEsig+/=\"},"
 	                       "{\"type\":\"redacted_thinking\",\"data\":\"FAKEhidden\"},"
 	                       "{\"type\":\"text\",\"text\":\"\\nI look in C:\\\\temp.\"},"
@@ -716,16 +716,16 @@ static void claude_key_tests(void) {
 	E.ai_prompt_cache = was_c;
 	free(rp.url); free(rp.headers); free(rp.body);
 	/* a sign-in to another provider in the middle of a chat with tools (12-26) */
-	aiPushMessageRaw(&d, "assistant", "[{\"type\":\"text\",\"text\":\"I look first.\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"list_dir\",\"input\":{}}]");
-	aiPushMessageRaw(&d, "user", "[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"a.txt\"},{\"type\":\"text\",\"text\":\"(sent while you were working) and b\"}]");
+	aiPushMessageRaw(&d, "assistant", "[{\"type\":\"text\",\"text\":\"I look first.\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"list_dir\",\"input\":{}}]", 1);
+	aiPushMessageRaw(&d, "user", "[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"a.txt\"},{\"type\":\"text\",\"text\":\"(sent while you were working) and b\"}]", 1);
 	aiPushMessage(&d, "assistant", "One file.");
 	ck(aiBuildRequest(&d, AI_PROVIDER_ANTHROPIC, &rp) == 0 && strstr(rp.body, "tool_use_id"), "another provider: Claude itself gets its tool turns as they were");
 	free(rp.url); free(rp.headers); free(rp.body);
 	ck(aiBuildRequest(&d, AI_PROVIDER_OPENAI, &rp) == 0 && !strstr(rp.body, "tool_use") && !strstr(rp.body, "tool_result"), "another provider: none in Claude's shape goes to an OpenAI host");
 	ckstr(rp.body, "{\"role\":\"assistant\",\"content\":\"I look first.\"},{\"role\":\"user\",\"content\":\"(sent while you were working) and b\"}", "another provider: what was said stays, by who said it");
 	free(rp.url); free(rp.headers); free(rp.body);
-	aiPushMessageBody(&d, "assistant", "\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{}\"}}]");
-	aiPushMessageBody(&d, "tool", "\"tool_call_id\":\"c1\",\"content\":\"a.txt\"");
+	aiPushMessageRaw(&d, "assistant", "\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{}\"}}]", 2);
+	aiPushMessageRaw(&d, "tool", "\"tool_call_id\":\"c1\",\"content\":\"a.txt\"", 2);
 	ck(aiBuildRequest(&d, AI_PROVIDER_ANTHROPIC, &rp) == 0 && !strstr(rp.body, "tool_calls") && !strstr(rp.body, "\"role\":\"tool\""), "another provider: nor an OpenAI one's to Claude");
 	free(rp.url); free(rp.headers); free(rp.body);
 	E.ai_stream = 0; E.ai_toolmode = 0;
@@ -850,7 +850,7 @@ static void stream_pipe_tests(void) {
 		ck(hsIdleMinutes(1) == 600 && hsIdleMinutes(0) == 600, "remote: remote_idle in the rc sets both");
 		setenv("HAKO_REMOTE_IDLE", "0", 1);
 		ck(hsIdleMinutes(0) == 0, "remote: HAKO_REMOTE_IDLE=0 wins, never");
-		ck(hkRcProjectDenied("remote_idle"), "remote: a cloned repo's .hakorc cannot keep this computer reachable");
+		ck(hkRcProjectDenied(hk_rc, "remote_idle"), "remote: a cloned repo's .hakorc cannot keep this computer reachable");
 		/* 11-21: a sign-in started from the phone opened this desk's browser and put its code on this desk's clipboard */
 		hs_attached = 1; hk_cmd_from_device = 1;
 		ck(!HK_DESK_ACTIONS_OK() && hkClipCopy("FAKE-device-code") == 0, "remote: a phone's command never opens this desk's browser or writes its clipboard");
@@ -955,7 +955,7 @@ static void resume_tests(void) {
 		aiPushMessage(&a, "user", u);
 		aiPushMessage(&a, "assistant", r);
 	}
-	ck(hkCompactHistory(&a) > 0, "resume: the chat folds");
+	ck(hkCompactHistory(&a, NULL) > 0, "resume: the chat folds");
 	clCleanupAI(&a);
 	for (int i = 0; i < 60; i++) { hkLogMessage("user", "later"); hkLogMessage("assistant", "fine"); }
 	memset(&a, 0, sizeof a);
@@ -1134,12 +1134,12 @@ static void long_session_tests(void) {
 	aiPushMessage(&a, "user", "the goal: fix the parser");
 	for (int i = 0; i < 40; i++) {
 		snprintf(m, sizeof(m), "[{\"type\":\"tool_use\",\"id\":\"t%d\",\"name\":\"read_file\",\"input\":{}}]", i);
-		aiPushMessageRaw(&a, "assistant", m);
+		aiPushMessageRaw(&a, "assistant", m, 1);
 		snprintf(m, sizeof(m), "[{\"type\":\"tool_result\",\"tool_use_id\":\"t%d\",\"content\":\"%s\"}]", i, blob);
-		aiPushMessageRaw(&a, "user", m);
+		aiPushMessageRaw(&a, "user", m, 1);
 	}
 	long before = hkContextUsed(&a);
-	ck(hkCompactHistory(&a) > 0, "a long native tool turn folds without waiting for the next prompt");
+	ck(hkCompactHistory(&a, NULL) > 0, "a long native tool turn folds without waiting for the next prompt");
 	ck(hkContextUsed(&a) < before / 2, "and that cuts the tokens");
 	ckstr(a.messages[0].content, "the goal", "and keeps the goal");
 	ckstr(a.messages[1].content, "ran read_file", "its digest names the tool, not the JSON");
@@ -1156,11 +1156,11 @@ static void long_session_tests(void) {
 	   "thoughts: those from the change on go, the hidden ones too, an earlier one stays");
 	ck(!strcmp(a.messages[4].content, "[{\"type\":\"tool_use\",\"id\":\"t4\",\"name\":\"grep\",\"input\":{\"pattern\":\"thinking\"}}]"), "thoughts: the call beside one is left as it was");
 	for (int i = 0; i < 20; i++) {
-		aiPushMessageRaw(&a, "assistant", a.messages[2].content);
-		aiPushMessageRaw(&a, "user", a.messages[3].content);
+		aiPushMessageRaw(&a, "assistant", a.messages[2].content, 1);
+		aiPushMessageRaw(&a, "user", a.messages[3].content, 1);
 	}
 	int stale = 0;
-	ck(hkCompactHistory(&a) > 0 && a.message_count == 8, "a chat with thoughts folds");
+	ck(hkCompactHistory(&a, NULL) > 0 && a.message_count == 8, "a chat with thoughts folds");
 	for (int i = 0; i < a.message_count; i++) stale += strstr(a.messages[i].content, "\"thinking\"") != NULL && strstr(a.messages[i].content, "signature") != NULL;
 	ck(!stale, "and none is left in what the fold keeps: what stood before them is gone");
 	long_msg_free(&a);
@@ -1173,11 +1173,11 @@ static void long_session_tests(void) {
 	aiPushMessage(&o, "user", "the goal: fix the parser");
 	for (int i = 0; i < 40; i++) {
 		snprintf(m, sizeof(m), "\"tool_calls\":[{\"id\":\"c%d\",\"function\":{\"name\":\"grep\",\"arguments\":\"{}\"}}]", i);
-		aiPushMessageBody(&o, "assistant", m);
+		aiPushMessageRaw(&o, "assistant", m, 2);
 		snprintf(m, sizeof(m), "\"tool_call_id\":\"c%d\",\"content\":\"%s\"", i, blob);
-		aiPushMessageBody(&o, "tool", m);
+		aiPushMessageRaw(&o, "tool", m, 2);
 	}
-	ck(hkCompactHistory(&o) > 0, "the OpenAI tool shape folds too");
+	ck(hkCompactHistory(&o, NULL) > 0, "the OpenAI tool shape folds too");
 	ckstr(o.messages[1].content, "ran grep", "its digest names the tool");
 	ck(!strcmp(o.messages[2].role, "assistant"), "its tail opens on the call, never on a tool answer");
 	long_msg_free(&o);
@@ -1203,7 +1203,7 @@ static void long_session_tests(void) {
 		aiPushMessage(&f, "user", m);
 		aiPushMessage(&f, "assistant", "ok");
 		for (int i = 0; i < 6; i++) aiPushMessage(&f, i % 2 ? "assistant" : "user", "tail");
-		int n = hkCompactHistory(&f);
+		int n = hkCompactHistory(&f, NULL);
 		ck(n > 0, "each round folds");
 		total += n;
 		ckstr(f.messages[1].content, "port 8443", "a rule from the first turn survives another fold");
@@ -1508,7 +1508,8 @@ static void model_limit_tests(void) {
    and that said only "try again later" */
 static void usage_tests(void) {
 	int was_t = E.ai_provider_type, was_s = E.ai_stream;
-	char *was_p = E.ai_oauth_provider;
+	char *was_p = E.ai_oauth_provider, *was_ep = E.ai_endpoint;
+	E.ai_endpoint = NULL;                    /* Groq's or a router's would ask for less */
 	unsetenv("HAKO_MAX_ITERS");
 	E.ai_provider_type = AI_PROVIDER_MITHRAEUM; ck(hkToolRoundCap() == 25, "tool cap: a local model keeps 25 rounds");
 	E.ai_provider_type = AI_PROVIDER_OLLAMA;    ck(hkToolRoundCap() == 25, "tool cap: ollama keeps 25");
@@ -1531,7 +1532,7 @@ static void usage_tests(void) {
 	ck(hkOutputCap(AI_PROVIDER_OPENAI, "anthropic/claude-3.5-sonnet") == 4096, "output: an old Claude through a router keeps 4096");
 	ck(hkOutputCap(AI_PROVIDER_OPENAI, "openai/gpt-oss-120b") == 4096, "output: gpt-oss keeps 4096");
 	ck(hkOutputCap(AI_PROVIDER_OPENAI, "gpt-4.1") == 4096, "output: GPT-4 keeps 4096");
-	E.ai_provider_type = was_t; E.ai_stream = was_s; E.ai_oauth_provider = was_p;
+	E.ai_provider_type = was_t; E.ai_stream = was_s; E.ai_oauth_provider = was_p; E.ai_endpoint = was_ep;
 
 	aiData d;
 	memset(&d, 0, sizeof(d));
@@ -1605,7 +1606,7 @@ static void compact_tests(void) {
 	/* too short to be worth folding */
 	aiPushMessage(&d, "user", "hello");
 	aiPushMessage(&d, "assistant", "hi");
-	ck(hkCompactHistory(&d) == 0, "a short conversation is left alone");
+	ck(hkCompactHistory(&d, NULL) == 0, "a short conversation is left alone");
 
 	/* a long one, with tool observations in the middle */
 	for (int i = 0; i < 20; i++) {
@@ -1615,7 +1616,7 @@ static void compact_tests(void) {
 		aiPushMessage(&d, "assistant", "<observation tool=\"grep\">lots of output</observation>");
 	}
 	int before_count = d.message_count;
-	int folded = hkCompactHistory(&d);
+	int folded = hkCompactHistory(&d, NULL);
 	ck(folded > 0, "a long conversation compacts");
 	ck(d.message_count < before_count, "compaction removes messages");
 	ck(d.message_count >= HK_CTX_KEEP_TAIL, "the recent tail survives");
@@ -1631,7 +1632,7 @@ static void compact_tests(void) {
 	ck(!strcmp(d.messages[2].role, "user"), "the tail begins on a user message");
 
 	/* compacting again when there is nothing left to fold must be a no-op */
-	int again = hkCompactHistory(&d);
+	int again = hkCompactHistory(&d, NULL);
 	ck(again == 0 || d.message_count >= HK_CTX_KEEP_TAIL, "repeat compaction is safe");
 
 	/* the real case: big tool output in the middle. This is what compaction is
@@ -1651,7 +1652,7 @@ static void compact_tests(void) {
 		aiPushMessage(&big, "user", obs);
 	}
 	long tok_before = hkContextUsed(&big);
-	int  big_folded = hkCompactHistory(&big);
+	int  big_folded = hkCompactHistory(&big, NULL);
 	long tok_after  = hkContextUsed(&big);
 	ck(big_folded > 0, "a conversation full of tool output compacts");
 	ck(tok_after < tok_before / 2, "compaction cuts the token count substantially");
@@ -1667,7 +1668,7 @@ static void compact_tests(void) {
 	memset(&t, 0, sizeof(t));
 	pthread_mutex_init(&t.lock, NULL);
 	for (int i = 0; i < 12; i++) aiPushMessage(&t, i % 2 ? "assistant" : "user", "ok");
-	int tiny = hkCompactHistory(&t);
+	int tiny = hkCompactHistory(&t, NULL);
 	ck(tiny == 0, "tiny messages are not replaced by a larger digest");
 	for (int i = 0; i < t.message_count; i++) { free(t.messages[i].role); free(t.messages[i].content); }
 	free(t.messages);
@@ -1800,12 +1801,19 @@ static void context_file_tests(void) {
 	cknot(d.system_prompt, "project context", "no context file, no context block");
 	free(d.system_prompt); d.system_prompt = NULL;
 
+	snprintf(cmd, sizeof(cmd), "mkdir -p %s/.claude && printf 'INNERMARKER\\n' > %s/.claude/CLAUDE.md", dir, dir);
+	if (system(cmd)) {}
+	hkLoadSkills(&d);
+	ckstr(d.system_prompt, "INNERMARKER", ".claude/CLAUDE.md is read");
+	free(d.system_prompt); d.system_prompt = NULL;
+
     /* CLAUDE.md alone is picked up */
 	snprintf(cmd, sizeof(cmd), "printf 'CLAUDEMARKER\\n' > %s/CLAUDE.md", dir);
 	if (system(cmd)) {}
 	hkLoadSkills(&d);
 	ckstr(d.system_prompt, "CLAUDEMARKER", "CLAUDE.md is read");
 	ckstr(d.system_prompt, "CLAUDE.md (project context)", "the header names the file it came from");
+	cknot(d.system_prompt, "INNERMARKER", "CLAUDE.md goes before .claude/CLAUDE.md");
 	free(d.system_prompt); d.system_prompt = NULL;
 
 	/* AGENTS.md outranks CLAUDE.md */
@@ -1816,12 +1824,43 @@ static void context_file_tests(void) {
 	cknot(d.system_prompt, "CLAUDEMARKER", "only one context file is loaded, not both");
 	free(d.system_prompt); d.system_prompt = NULL;
 
-	/* hako's own file outranks everything */
+	/* hako's own file comes first, and the shared one with it */
 	snprintf(cmd, sizeof(cmd), "mkdir -p %s/.hako && printf 'HAKOMARKER\\n' > %s/.hako/HAKO.md", dir, dir);
 	if (system(cmd)) {}
 	hkLoadSkills(&d);
-	ckstr(d.system_prompt, "HAKOMARKER", "HAKO.md wins when present");
-	cknot(d.system_prompt, "AGENTSMARKER", "HAKO.md suppresses the fallbacks");
+	const char *own = d.system_prompt ? strstr(d.system_prompt, "# HAKO.md (project context)\n\nHAKOMARKER") : NULL;
+	ck(own != NULL, "HAKO.md is read");
+	ckstr(own ? own : "", "# AGENTS.md (project context)\n\nAGENTSMARKER", "and AGENTS.md after it");
+	cknot(d.system_prompt, "CLAUDEMARKER", "one shared file is loaded, not two");
+	free(d.system_prompt); d.system_prompt = NULL;
+
+	snprintf(cmd, sizeof(cmd), "mkdir %s/off && mv %s/AGENTS.md %s/CLAUDE.md %s/off", dir, dir, dir, dir);
+	if (system(cmd)) {}
+	hkLoadSkills(&d);
+	ckstr(d.system_prompt, "HAKOMARKER", ".hako/HAKO.md is read beside .claude/CLAUDE.md");
+	ckstr(d.system_prompt, "INNERMARKER", ".claude/CLAUDE.md is read beside .hako/HAKO.md");
+	free(d.system_prompt); d.system_prompt = NULL;
+
+	snprintf(cmd, sizeof(cmd), "cp %s/.claude/CLAUDE.md %s/.hako/HAKO.md", dir, dir);
+	if (system(cmd)) {}
+	hkLoadSkills(&d);
+	own = d.system_prompt ? strstr(d.system_prompt, "INNERMARKER") : NULL;
+	ck(own && !strstr(own + 1, "INNERMARKER"), "a copy of the shared notes goes up once");
+	free(d.system_prompt); d.system_prompt = NULL;
+	snprintf(cmd, sizeof(cmd), "mv %s/off/AGENTS.md %s/off/CLAUDE.md %s && rmdir %s/off", dir, dir, dir, dir);
+	if (system(cmd)) {}
+
+	snprintf(cmd, sizeof(cmd), "printf '# HAKO.md\\n\\nProject context for hako-code. Add notes/instructions/rules here. "
+		"Loaded as system prompt context when present.\\n' > %s/.hako/HAKO.md", dir);
+	if (system(cmd)) {}
+	hkLoadSkills(&d);
+	ckstr(d.system_prompt, "AGENTSMARKER", "the placeholder :trust used to write hides nothing");
+	free(d.system_prompt); d.system_prompt = NULL;
+	snprintf(cmd, sizeof(cmd), "rm -rf %s/.hako/HAKO.md", dir);
+	if (system(cmd)) {}
+	hkGrantProjectTrust();
+	hkLoadSkills(&d);
+	ckstr(d.system_prompt, "AGENTSMARKER", "a trusted folder's notes are read");
 	free(d.system_prompt); d.system_prompt = NULL;
 
 	/* a binary file must be refused, not pasted into the prompt */
@@ -2009,7 +2048,7 @@ static void todo_tests(void) {
 		memset(m, 'y', sizeof(m) - 1); m[sizeof(m) - 1] = '\0';
 		aiPushMessage(&d, i % 2 ? "assistant" : "user", m);
 	}
-	int folded = hkCompactHistory(&d);
+	int folded = hkCompactHistory(&d, NULL);
 	ck(folded > 0, "the conversation compacts");
 	ckstr(d.system_prompt, "[ ] ship the release", "the task list survives compaction");
 
@@ -2167,7 +2206,7 @@ static void memory_tests(void) {
 		memset(m, 'z', sizeof(m) - 1); m[sizeof(m) - 1] = '\0';
 		aiPushMessage(&d, i % 2 ? "assistant" : "user", m);
 	}
-	ck(hkCompactHistory(&d) > 0, "the conversation compacts");
+	ck(hkCompactHistory(&d, NULL) > 0, "the conversation compacts");
 	ckstr(d.system_prompt, "make all, not make", "memory survives compaction");
 
 	/* files on disk, one fact each, editable by hand */
@@ -2802,7 +2841,7 @@ static void cost_tests(void) {
 	hkUpdateUsage(&d3, "{\"usage\":{\"prompt_tokens\":10000,\"completion_tokens\":0,"
 	                   "\"prompt_tokens_details\":{\"cached_tokens\":8000}}}");
 	c = hkSessionCostUSD(&d3);
-	ck(c > 0.02499 && c < 0.02501, "other models keep their input at full price");
+	ck(c > 0.01499 && c < 0.01501, "other models: what they read back at its own price, not the full one");
 	E.ai_model = saved_model; E.ai_oauth_provider = saved_oauth; E.ai_provider_type = saved_type;
 }
 
@@ -2832,6 +2871,24 @@ static void bar_meter_tests(void) {
 /* The bar's climb once the window changed width since it was drawn: every bar row ends
    in \n, so a reflowing terminal re-wraps each on its own. "Everything wrapped once",
    twice the bar's height, climbed up to ten rows past it and erased the chat (12-21) */
+/* ctrl+o as a reply prints: the bar came back between the two, and the render took it down in its file only (12-30) */
+static void capture_bar_tests(void) {
+	aiData d; memset(&d, 0, sizeof d); pthread_mutex_init(&d.lock, NULL);
+	d.history = calloc(AI_HISTORY_MAX, sizeof(char *)); d.history_role = calloc(AI_HISTORY_MAX, 1);
+	aiPushHistoryStore(&d, "what was said", HK_ROLE_USER);
+	int h = cl_bar_h, f = cl_bar_field, c = cl_bar_cols, rows = 0; clStreamLine *at = cl_stream_at;
+	clStreamLine half; memset(&half, 0, sizeof half); strcpy(half.buf, "half a line"); half.len = half.echoed = 11; half.shown = 13;
+	cl_bar_h = 5; cl_bar_field = 2; cl_bar_cols = 100; cl_stream_at = &half;
+	char *b = clCaptureRange(&d, 0, d.history_count, 1, HK_ROLE_SYSTEM, &rows);
+	ckstr(b, "what was said", "the transcript has the chat");
+	cknot(b, "\x1b[J", "and nothing that takes the bar down");
+	cknot(b, "half a line", "nor the line being written");
+	ck(cl_bar_h == 5 && cl_bar_field == 2, "the bar on the screen is still known to be there");
+	ck(half.shown == 13 && cl_out_depth == 0, "and so is the line over it");
+	free(b); cl_bar_h = h; cl_bar_field = f; cl_bar_cols = c; cl_stream_at = at;
+	aiClearHistory(&d); free(d.history); free(d.history_role); pthread_mutex_destroy(&d.lock);
+}
+
 static void bar_climb_tests(void) {
 	int keep_composing = cl_composing, keep_len = cl_line_len, keep_cur = cl_line_cur;
 	const char *keep_buf = cl_line_buf, *keep_prompt = cl_line_prompt;
@@ -2972,11 +3029,11 @@ static void stale_read_tests(void) {
 	char *rc = hkExecTool("read_file", "{\"path\":\"c.txt\"}");              /* 3, a native tool message */
 	hkJsonEscapeInto(rc ? rc : "", esc, (int)sizeof esc);
 	snprintf(body, sizeof body, "\"tool_call_id\":\"call_1\",\"content\":\"%s\"", esc);
-	aiPushMessageBody(&G_AI, "tool", body);
+	aiPushMessageRaw(&G_AI, "tool", body, 2);
 	char *w = hkExecTool("write_file", "{\"path\":\"a.txt\",\"content\":\"new\\n\"}");   /* 4: a.txt changed */
 	aiPushMessage(&G_AI, "user", "<observation tool=\"write_file\">wrote</observation>");
 	char *rc2 = hkExecTool("read_file", "{\"path\":\"c.txt\"}");             /* 5: c.txt read again */
-	aiPushMessageBody(&G_AI, "tool", body);
+	aiPushMessageRaw(&G_AI, "tool", body, 2);
 	hkSlimOldReads(&G_AI);
 	ck(stale_has(1, "<observation tool=\"read_file\">(an older read of a.txt, taken out") && !stale_has(1, "aaaa"),
 	   "a read of a file written since gives way to a line saying so");
@@ -3478,6 +3535,38 @@ static void rc_unified_tests(void) {
 	cknot(t, "theme=", "state no longer saves the theme");
 	free(t);
 
+	/* an address goes with its provider: a folder on Claude, opened after a hako on ChatGPT elsewhere,
+	   sent Claude's key to ChatGPT (12-27) */
+	{
+		enum aiProviderType pt = E.ai_provider_type;
+		char *pe = E.ai_endpoint, sh[PATH_MAX + 16];
+		int pin = hk_rc_pin.endpoint;
+		snprintf(sh, sizeof sh, "%s/sharedstate", home);
+		put(sh, "ai_provider=openai\nai_endpoint=https://chatgpt.com/backend-api/codex\n");
+		E.ai_endpoint = NULL; hk_rc_pin.endpoint = 0;
+		put(sp, "ai_provider=anthropic\n");
+		hkLoadSessionFile(sh, 0); hkLoadSessionFile(sp, 1);
+		ck(E.ai_provider_type == AI_PROVIDER_ANTHROPIC && !E.ai_endpoint, "a folder on Claude does not take over ChatGPT's address");
+		put(sp, "ai_provider=openai\n");
+		hkLoadSessionFile(sh, 0); hkLoadSessionFile(sp, 1);
+		ck(!E.ai_endpoint, "nor does a folder on OpenAI's own");
+		put(sp, "ai_provider=openai\nai_endpoint=https://openrouter.ai/api\n");
+		hkLoadSessionFile(sh, 0); hkLoadSessionFile(sp, 1);
+		ck(E.ai_endpoint && !strcmp(E.ai_endpoint, "https://openrouter.ai/api"), "a folder's own address is the one it gets");
+		free(E.ai_endpoint); E.ai_endpoint = strdup("https://mine.example"); hk_rc_pin.endpoint = 1;
+		put(sp, "ai_provider=openai\n");
+		hkLoadSessionFile(sh, 0); hkLoadSessionFile(sp, 1);
+		ck(E.ai_endpoint && !strcmp(E.ai_endpoint, "https://mine.example"), "an address from .hakorc stays while the provider does");
+		hk_rc_pin.endpoint = 0; E.ai_provider_type = AI_PROVIDER_ANTHROPIC;
+		free(E.ai_endpoint); E.ai_endpoint = strdup("https://chatgpt.com/backend-api/codex");
+		hkHealEndpoint();
+		ck(!E.ai_endpoint, "a folder already saved with the two mixed is put right at the start");
+		free(E.ai_endpoint); E.ai_endpoint = strdup("https://claude-proxy.example");
+		hkHealEndpoint();
+		ck(E.ai_endpoint != NULL, "a proxy of one's own for Claude is left alone");
+		free(E.ai_endpoint); E.ai_endpoint = pe; E.ai_provider_type = pt; hk_rc_pin.endpoint = pin;
+	}
+
 	/* the project's own .hakorc: only once trusted, never for a denied key */
 	char proj[PATH_MAX + 8], prc[PATH_MAX + 16], keep[PATH_MAX];
 	if (!getcwd(keep, sizeof keep)) keep[0] = '\0';
@@ -3590,10 +3679,10 @@ static void rc_unified_tests(void) {
 		ck(hkSlashRefusedRemote(":resume abc123") == 2 && hkSlashRefusedRemote(":session new") == 2 && hkSlashRefusedRemote(":trust") == 1,
 		   "remote on: and is told so, not that it asked to widen what the agent may do (12-10)");
 		ckstr(hk_refused[hkSlashRefusedRemote(":auto on")], ":mode auto", "remote on: :auto names what a device can do instead (12-23)");
-		ck(!hkSlashRefusedRemote(":session") && !hkSlashRefusedRemote(":sessions") && !hkSlashRefusedRemote(":clear"),
-		   "remote on: but can see this chat, and clear it");
+		ck(hkSlashRefusedRemote(":clear") == 2 && hkSlashRefusedRemote("/clear") == 2, "remote on: nor clear it, which begins a new one (12-30)");
+		ck(!hkSlashRefusedRemote(":session") && !hkSlashRefusedRemote(":sessions"), "remote on: but can see this chat");
 		hs_attached = 0;
-		ck(!hkSlashRefusedRemote(":resume abc123"), "a headless --serve: the page picks the chat");
+		ck(!hkSlashRefusedRemote(":resume abc123") && !hkSlashRefusedRemote(":clear"), "a headless --serve: the page picks the chat");
 		hs_attached = was;
 	}
 	ck(hkInstalledBy("/opt/homebrew/Cellar/hako/0.4.8/bin/hako") && hkInstalledBy("/home/linuxbrew/.linuxbrew/Cellar/hako/0.4.8/bin/hako")
@@ -3687,9 +3776,10 @@ static void cmd_and_context_tests(void) {
 /* A wake (a resize, the end of a turn, a tool that wants the keyboard) landing after
    clReadKey looked for one and before it waits: looked for, then waited in read(), it
    was lost until the next key (12-21). A thread signals while the start of the wait walks
-   past it; if the wait does not end, a byte on stdin ends it and it counts as lost. */
+   past it; if the wait does not end, a byte on stdin ends it and it counts as lost. A round that
+   was only slow (a busy machine) takes its byte back out: it stayed for the next one (12-30). */
 static pthread_t rk_main;
-static volatile int rk_go, rk_back, rk_in, rk_stop;
+static volatile int rk_go, rk_back, rk_in, rk_stop, rk_put, rk_over;
 static void *rk_waker(void *arg) {
 	(void)arg;
 	for (int i = 1; ; i++) {
@@ -3698,15 +3788,16 @@ static void *rk_waker(void *arg) {
 		long t0 = hk_time_ms();
 		for (int n = 0; rk_back < i; n++) {
 			if (n > 5000) sched_yield();
-			if (t0 && hk_time_ms() - t0 > 200) { t0 = 0; if (write(rk_in, "x", 1) < 0) {} }
+			if (t0 && hk_time_ms() - t0 > 1000) { t0 = 0; if (write(rk_in, "x", 1) == 1) rk_put = i; }
 		}
+		rk_over = i;
 	}
 }
 static void read_key_tests(void) {
 	int p[2], was = dup(STDIN_FILENO), lost = 0, n = 0;
 	if (was < 0 || pipe(p) != 0) { ck(0, "read key: pipe"); return; }
 	dup2(p[0], STDIN_FILENO);
-	rk_in = p[1]; rk_main = pthread_self(); rk_go = rk_back = rk_stop = 0;
+	rk_in = p[1]; rk_main = pthread_self(); rk_go = rk_back = rk_stop = rk_put = rk_over = 0;
 	clWinchInstall();
 	hk_need_stdin = 0; cl_winch = 0;
 	pthread_t th;
@@ -3717,9 +3808,12 @@ static void read_key_tests(void) {
 			cl_turn_done = 0;
 			rk_go = ++n;
 			for (volatile int d = (n % 1000) * 8; d > 0; d--) {}
-			if (clReadKey(&c) == 1) lost++;
+			int got = clReadKey(&c) == 1;
+			lost += got;
 			while (!cl_turn_done) {}        /* its signal is in before the next one */
 			rk_back = n;
+			for (int k = 0; rk_over < n; k++) if (k > 5000) sched_yield();
+			if (rk_put == n && !got && read(p[0], &c, 1) < 0) {}
 		}
 		rk_stop = 1;
 		pthread_join(th, NULL);
@@ -4127,6 +4221,9 @@ static void truncation_notice_tests(void) {
 
 	E.ai_auto_approve = saved_auto;
 	if (chdir(cwd) != 0) { /* nothing useful to do */ }
+	char cmd[64];                                                 /* 300 KB a run stayed in /tmp */
+	snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+	if (system(cmd)) {}
 }
 
 static void catalog_tests(void) {
@@ -4165,6 +4262,7 @@ static void catalog_tests(void) {
 		{ "claude-opus-4-5-20251101", 5.0 }, { "anthropic/claude-opus-4.8", 5.0 },
 		{ "anthropic/claude-opus-5.6", 4.0 }, { "anthropic/claude-haiku-5.5", 0.10 },
 		{ "gpt-6.1-sol", 2.0 }, { "deepseek-flash", 0.15 },
+		{ "gpt-6.2-sol", 2.0 }, { "openai/gpt-6.3-astra", 8.0 }, { "gemini-helium", 1.5 }, { "gpt-6.1-terra", 1.0 },
 		{ "grok-4.7", 2.0 }, { "openai/gpt-oss-120b", 0.15 }, { NULL, 0 }
 	};
 	for (int i = 0; price[i].model; i++) {
@@ -4512,6 +4610,166 @@ static int count_of(const char *hay, const char *needle) {
 	return n;
 }
 
+#if defined(HAKO_RELAY) && !defined(_WIN32)
+static int name_posted(const char *log, char *text, size_t cap, char *raw, size_t rcap) {
+	uint8_t key[32], blob[256];
+	char *got = slurp(log), *body = got ? strstr(got, "--data-binary\n") : NULL;
+	int ok = body && strstr(got, "http://127.0.0.1:9/v1/name\n") && strstr(got, "Authorization: Bearer FAKE-token\n");
+	*text = *raw = '\0';
+	if (ok) {
+		snprintf(raw, rcap, "%.*s", (int)strcspn(body + 14, "\n"), body + 14);
+		size_t n = 0, bits = 0; unsigned acc = 0;
+		for (char *c = raw; *c && n < sizeof blob; c++) {
+			const char *abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", *at = strchr(abc, *c);
+			if (!at) return free(got), 0;
+			acc = acc << 6 | (unsigned)(at - abc);
+			if ((bits += 6) >= 8) { bits -= 8; blob[n++] = (uint8_t)(acc >> bits); }
+		}
+		hkNameKey(key, hr_k);
+		ok = n > 40 && n - 40 < cap && crypto_aead_unlock((uint8_t *)text, blob + 24, key, blob, NULL, 0, blob + 40, n - 40) == 0;
+		if (ok) text[n - 40] = '\0';
+	}
+	free(got);
+	return ok;
+}
+#endif
+static void device_name_tests(void) {
+#if defined(HAKO_RELAY) && !defined(_WIN32)
+	char dir[] = "/tmp/hakonameXXXXXX", f[64], log[64], text[200], raw[2][300], want[160], host[128];
+	if (!mkdtemp(dir)) { ck(0, "computer's name: a folder for it"); return; }
+	snprintf(f, sizeof f, "%s/curl", dir); snprintf(log, sizeof log, "%s/args", dir);
+	FILE *c = fopen(f, "w");
+	if (c) { fprintf(c, "#!/bin/sh\nprintf '%%s\\n' \"$@\" >'%s'\nprintf ok\n", log); fclose(c); }
+	chmod(f, 0755);
+	char *path = strdup(getenv("PATH") ? getenv("PATH") : "/usr/bin:/bin"), with[4200];
+	snprintf(with, sizeof with, "%s:%.4000s", dir, path);
+	setenv("PATH", with, 1);
+	hkRelay was = hrm, was_f = hr;
+	uint8_t k[32]; memcpy(k, hr_k, 32);
+	memset(hr_k, 7, 32);
+	snprintf(hrm.url, sizeof hrm.url, "http://127.0.0.1:9"); snprintf(hrm.token, sizeof hrm.token, "FAKE-token");
+	snprintf(hr.url, sizeof hr.url, "http://127.0.0.1:9");   snprintf(hr.token, sizeof hr.token, "FAKE-token");
+
+	if (gethostname(host, sizeof host)) host[0] = '\0';
+	host[sizeof host - 1] = '\0'; host[strcspn(host, ".")] = '\0';
+	snprintf(want, sizeof want, "computer:%.60s", *host ? host : "computer");
+	hrPostComputer();
+	ck(name_posted(log, text, sizeof text, raw[0], sizeof raw[0]) && !strcmp(text, want), "computer's name: the account's own entry says which computer it is");
+	ck(!strstr(raw[0], "computer") && (!*host || !strstr(raw[0], host)), "computer's name: the relay sees none of it");
+	hrPostComputer();
+	ck(name_posted(log, text, sizeof text, raw[1], sizeof raw[1]) && strcmp(raw[0], raw[1]), "computer's name: sealed anew each time");
+	remove(log);
+	hrPostName();
+	ck(name_posted(log, text, sizeof text, raw[1], sizeof raw[1]) && !strncmp(text, "code:", 5) && strchr(text, '\t'), "computer's name: a folder's entry stays as it was");
+	char here[PATH_MAX] = "", deep[PATH_MAX], *said = E.session_name, *q;
+	if (!getcwd(here, sizeof here)) here[0] = '\0';
+	for (int i = 0, bad = 0; i < 4; i++) {
+		snprintf(deep, sizeof deep, "%s/%.*s", dir, 120 + i, "xxx"
+			"\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9"
+			"\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9" "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ");
+		E.session_name = i & 1 ? "a chat" : NULL;
+		if (mkdir(deep, 0755) == 0 && chdir(deep) == 0) {
+			hrPostName();
+			bad |= !name_posted(log, text, sizeof text, raw[1], sizeof raw[1]) || !(q = strchr(text, '\t')) || ((unsigned char)q[1] & 0xC0) == 0x80;
+			if (chdir(here)) {}
+			rmdir(deep);
+		} else bad = 1;
+		if (i == 3) ck(!bad, "computer's name: a long folder's end starts at a whole letter");
+	}
+	E.session_name = said;
+	memset(hr_k, 8, 32);
+	ck(!name_posted(log, text, sizeof text, raw[1], sizeof raw[1]), "computer's name: another account's key does not open it");
+
+	struct stat one = {0}, two = {0};
+	char keyf[PATH_MAX + 16], sd[PATH_MAX];
+	if (hkProjectStateDir(sd, sizeof sd) && hkFmtFits(keyf, sizeof keyf, "%s/remote", sd)) {
+		int made = hrProjectKey(1) == 0 && stat(keyf, &one) == 0;
+		remove(f);
+		made = made && link(keyf, f) == 0 && hrProjectKey(1) == 0 && stat(keyf, &two) == 0;
+		ck(made && one.st_ino != two.st_ino && (two.st_mode & 0777) == 0600, "remote: a folder's key is put in place whole, never written over");
+		remove(keyf);
+	}
+	hrm = was; hr = was_f; memcpy(hr_k, k, 32);
+	setenv("PATH", path, 1); free(path);
+	remove(log); remove(f); rmdir(dir);
+#endif
+}
+
+static void held_tests(void) {
+	aiData d; clInitAI(&d);
+	hkGenSessionId(); hkHandleSlash(&d, ":name first chat"); hkHandleSlash(&d, ":color red");
+	const char *nm = E.session_name, *co = E.session_color, *id = E.session_id;
+	char was[32]; snprintf(was, sizeof was, "%s", id ? id : "");
+	hkHandleSlash(&d, ":name another"); hkHandleSlash(&d, ":color blue"); hkGenSessionId();
+	char *over[24];
+	for (int i = 0; i < 24; i++) if ((over[i] = malloc(8 + (size_t)i / 8 * 8))) memset(over[i], 'z', 8 + (size_t)i / 8 * 8);
+	ck(nm && !strcmp(nm, "first chat") && co && !strcmp(co, "red") && id && !strcmp(id, was), "a name another thread is reading outlives its change");
+	for (int i = 0; i < 24; i++) free(over[i]);
+	ck(E.session_name && !strcmp(E.session_name, "another"), "and the new one is there");
+	hkRcSet("x_held", "first value");
+	const char *v = hkRcGet(HK_RC_CODE, "x_held");
+	hkRcSet("x_held", "other value");
+	ck(v && !strcmp(v, "first value") && !strcmp(hkRcGet(HK_RC_CODE, "x_held"), "other value"), "so does a setting");
+	hsBuf b = {0};
+	hsPutFmt(&b, "%0900d|%s", 7, "end");
+	ck(b.len == 904 && !strcmp(b.buf + 900, "|end"), "a long value is put whole");
+	free(b.buf);
+	clCleanupAI(&d);
+}
+
+static void link_tests(void) {
+	char tmpl[] = "/tmp/hakolnkXXXXXX", cwd[PATH_MAX], path[PATH_MAX], what[200];
+	char *dir = mkdtemp(tmpl);
+	if (!dir || !getcwd(cwd, sizeof cwd)) { printf("FAIL link mkdtemp\n"); fails++; return; }
+	snprintf(path, sizeof path, "%s/src", dir); mkdir(path, 0755);
+	snprintf(path, sizeof path, "%s/src/a b.c", dir); hk_fs_write(path, "x", 1, 0);
+	snprintf(path, sizeof path, "%s/src/a.c", dir); hk_fs_write(path, "x", 1, 0);
+	snprintf(path, sizeof path, "%s/caf\xC3\xA9.png", dir); hk_fs_write(path, "x", 1, 0);
+	if (chdir(dir)) {}
+	static const struct { const char *line, *at, *to; } T[] = {
+		{ "see https://example.com/a?b=1&c=2.",        "https://example.com/a?b=1&c=2", "https://example.com/a?b=1&c=2" },
+		{ "(https://en.wikipedia.org/wiki/C_(language))", "https://en.wikipedia.org/wiki/C_(language)", "/wiki/C_(language)" },
+		{ "docs \x1b[2m(https://example.com/x)\x1b[0m",  "https://example.com/x", "https://example.com/x" },
+		{ "url=https://example.com/x",                 "https://example.com/x", "https://example.com/x" },
+		{ "https://example.com/caf\xC3\xA9",            "https://example.com/caf\xC3\xA9", "/caf%C3%A9" },
+		{ "wrote src/a.c, done",                       "src/a.c", "/src/a.c" },
+		{ "at src/a.c:12:3: error",                    "src/a.c:12:3", "/src/a.c" },
+		{ "\x1b[36m./src/a.c\x1b[0m",                  "./src/a.c", "/src/a.c" },
+		{ "caf\xC3\xA9.png is there",                   "caf\xC3\xA9.png", "/caf%C3%A9.png" },
+		{ "src/gone.c and src/ and 1.5 and/or e.g.",   "", "" },
+		{ "http:// https:// file:///etc/passwd",       "", "" },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof *T; i++) {
+		clLink l[CL_LINKS];
+		int n = clFindLinks(T[i].line, l, CL_LINKS);
+		snprintf(what, sizeof what, "link: %.80s", T[i].line);
+		if (!*T[i].at) { ck(n == 0, what); }
+		else {
+			size_t al = strlen(T[i].at), tl = strlen(T[i].to);
+			ck(n == 1 && (size_t)(l[0].end - l[0].at) == al && !strncmp(l[0].at, T[i].at, al)
+			   && strlen(l[0].to) >= tl && !strcmp(l[0].to + strlen(l[0].to) - tl, T[i].to), what);
+		}
+		for (int k = 0; k < n; k++) free(l[k].to);
+	}
+	static const struct { const char *force, *prog, *term, *ver; int want; } W[] = {
+		{ NULL, "rex", "xterm-rex", NULL, 1 }, { NULL, NULL, "xterm-256color", NULL, 0 }, { NULL, "Apple_Terminal", "xterm-256color", NULL, 0 },
+		{ NULL, "tmux", "tmux-256color", "3.5a", 1 }, { NULL, "tmux", "tmux-256color", "3.2", 0 }, { "1", NULL, "dumb", NULL, 1 }, { "0", "rex", "xterm-rex", NULL, 0 },
+	};
+	static const char *const V[] = { "HAKO_LINKS", "TERM_PROGRAM", "TERM", "TERM_PROGRAM_VERSION", "TMUX", "VTE_VERSION", "WT_SESSION", "KONSOLE_VERSION" };
+	char *was[8];
+	for (int i = 0; i < 8; i++) { const char *v = getenv(V[i]); was[i] = v ? strdup(v) : NULL; }
+	for (size_t i = 0; i < sizeof W / sizeof *W; i++) {
+		const char *v[4] = { W[i].force, W[i].prog, W[i].term, W[i].ver };
+		for (int k = 0; k < 8; k++) if (k < 4 && v[k]) setenv(V[k], v[k], 1); else unsetenv(V[k]);
+		snprintf(what, sizeof what, "links in %s, %s%s", W[i].prog ? W[i].prog : "no name", W[i].term, W[i].force ? ", forced" : "");
+		ck(hkLinksWanted() == W[i].want, what);
+	}
+	for (int i = 0; i < 8; i++) { if (was[i]) setenv(V[i], was[i], 1); else unsetenv(V[i]); free(was[i]); }
+	if (chdir(cwd)) {}
+	snprintf(what, sizeof what, "rm -rf %s", dir);
+	if (system(what)) {}
+}
+
 static void image_tests(void) {
 	char tmpl[] = "/tmp/hakoimgXXXXXX";
 	char *dir = mkdtemp(tmpl);
@@ -4586,6 +4844,51 @@ static void image_tests(void) {
 	ckstr(j, "\"content\":\"what is [image #1]?\"}", "the local engine gets the words only");
 	cknot(j, b64, "and no image bytes");
 	free(j);
+
+	{
+		aiData p;
+		char *tb = clB64Encode((const unsigned char *)png, sizeof png - 1), resp[600], rd[PATH_MAX * 2], *got;
+		int auto_was = E.ai_auto_approve;
+		memset(&p, 0, sizeof p); clInitAI(&p);
+		E.ai_auto_approve = 1;
+		hkGrantProjectTrust();
+		snprintf(resp, sizeof resp, "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"the page\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"%s\"}]}}", tb);
+		snprintf(path, sizeof path, "%s/proj/pic.png", dir); hk_fs_write(path, png, sizeof png - 1, 0);
+		snprintf(rd, sizeof rd, "{\"path\":\"pic.png\"}");
+		E.ai_provider_type = AI_PROVIDER_ANTHROPIC;
+		got = hkMcpText(resp);
+		ckstr(got, "the page\n[image #", "a tool's picture is kept, beside its words");
+		ckstr(got, "(image/png", "and named by its kind");
+		free(got);
+		hkPicturesPush(&p);
+		ck(p.message_count == 1 && !strcmp(p.messages[0].role, "user") && hkImageRefs(p.messages[0].content) == 1, "it follows the answers, in a message of its own");
+		j = aiBuildMessagesJson(&p, 0, 0);
+		ckstr(j, tb, "and the model gets its bytes");
+		free(j);
+		hkPicturesPush(&p);
+		ck(p.message_count == 1, "once");
+		got = hkExecTool("read_file", rd);
+		ckstr(got, "[image #", "read_file on a picture shows it");
+		free(got);
+		aiFreeMessages(&p);
+		char **seen = NULL; int seen_n = 0, seen_cap = 0;
+		hkRunOneTool(&p, "read_file", rd, &seen, &seen_n, &seen_cap, NULL);
+		j = aiBuildMessagesJson(&p, 0, 0);
+		ck(count_of(j, tb) == 1, "with calls written as text the picture goes with the answer itself");
+		free(j);
+		E.ai_model = "blind-1"; snprintf(hk_blind, sizeof hk_blind, "blind-1");
+		got = hkMcpText(resp);
+		ckstr(got, "Only its text can be read here", "a model that takes words only is told so");
+		free(got);
+		*hk_blind = '\0'; E.ai_model = NULL;
+		int tried = 0;
+		E.ai_model = "blind-2";
+		ck(hkAskAgain(&p, "{\"error\":{\"message\":\"this model does not support image input\"}}", &tried) == 1 && !hkImageWire(), "one that refuses pictures is asked again with the words");
+		ck(!hkAskAgain(&p, "{\"error\":{\"message\":\"this model does not support image input\"}}", &tried), "once");
+		*hk_blind = '\0'; E.ai_model = NULL; *hk_pics = '\0';
+		E.ai_auto_approve = auto_was;
+		free(tb);
+	}
 
 	/* only the newest few ride along on every request */
 	E.ai_provider_type = AI_PROVIDER_ANTHROPIC;
@@ -5347,7 +5650,7 @@ static void secrets_at_rest_tests(void) {
 	int fd[2];
 	if (pipe(fd) == 0) {
 		pid_t k = fork();
-		if (k == 0) { dup2(fd[1], 2); close(fd[0]); hkRcParse(rc, 0); _exit(0); }
+		if (k == 0) { dup2(fd[1], 2); close(fd[0]); hkRcParse(hk_rc_tabs[1], rc, 0); _exit(0); }
 		close(fd[1]);
 		char buf[512] = "";
 		ssize_t n = read(fd[0], buf, sizeof buf - 1);
@@ -5520,6 +5823,56 @@ static void creds_tests(void) {
 	hkApplyProviderAlias("anthropic");
 	clCredsRestoreFor(hkProviderLabel());
 	ck(E.ai_api_key && !strcmp(E.ai_api_key, "envkey"), "creds: and a swap back still has it");
+
+	/* each exported key goes to its own provider: the last in a list went to any address (12-28) */
+	{
+		static const char *const VAR[] = { "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY",
+			"CEREBRAS_API_KEY", "DEEPSEEK_API_KEY", "MISTRAL_API_KEY", "TOGETHER_API_KEY", "FIREWORKS_API_KEY", "OPENROUTER_API_KEY",
+			"XAI_API_KEY", "NOUS_API_KEY", "OLLAMA_API_KEY", "HAKO_API_KEY", "CLAW_API_KEY", "HAKO_PROVIDER", "HAKO_ENDPOINT", "HAKO_MODEL" };
+		enum { VARS = sizeof VAR / sizeof *VAR };
+		static const struct { const char *prov, *ep, *set, *key, *label; } T[] = {
+			{ "openai",  NULL,                         "OPENAI GROQ XAI",       "OPENAI",    "openai" },
+			{ "groq",    NULL,                         "OPENAI GROQ MISTRAL",   "GROQ",      "groq" },
+			{ "groq",    NULL,                         "OPENAI",                NULL,        "groq" },
+			{ "nous",    NULL,                         "OPENAI",                NULL,        "nous" },
+			{ "openai",  "https://mine.example",       "OPENAI GROQ",           "OPENAI",    "openai" },
+			{ "anthropic", NULL,                       "ANTHROPIC OPENAI GROQ", "ANTHROPIC", "anthropic" },
+			{ NULL,      NULL,                         "GROQ",                  "GROQ",      "groq" },
+			{ NULL,      NULL,                         "MISTRAL ANTHROPIC",     "ANTHROPIC", "anthropic" },
+			{ NULL,      "https://api.groq.com/openai", "ANTHROPIC GROQ",       "GROQ",      "groq" },
+			{ NULL,      NULL,                         "OLLAMA",                NULL,        "none" },
+		};
+		char *was[VARS], *pe = E.ai_endpoint;
+		enum aiProviderType pt = E.ai_provider_type;
+		for (int i = 0; i < VARS; i++) { const char *v = getenv(VAR[i]); was[i] = v ? strdup(v) : NULL; unsetenv(VAR[i]); }
+		E.ai_endpoint = NULL;
+		for (size_t i = 0; i < sizeof T / sizeof *T; i++) {
+			creds_wipe();
+			E.ai_provider_type = AI_PROVIDER_NONE; free(E.ai_endpoint); E.ai_endpoint = NULL;
+			if (T[i].prov) hkApplyProviderAlias(T[i].prov);
+			if (T[i].ep) { free(E.ai_endpoint); E.ai_endpoint = strdup(T[i].ep); }
+			char names[64], *sp = NULL, what[160];
+			snprintf(names, sizeof names, "%s", T[i].set);
+			for (char *w = strtok_r(names, " ", &sp); w; w = strtok_r(NULL, " ", &sp)) {
+				char var[40]; snprintf(var, sizeof var, "%s_API_KEY", w); setenv(var, w, 1);
+			}
+			clApplyEnv();
+			snprintf(what, sizeof what, "env keys: %s, with %s exported", T[i].prov ? T[i].prov : T[i].ep ? T[i].ep : "a first start", T[i].set);
+			ck(!strcmp(hkProviderLabel(), T[i].label) && (T[i].key ? E.ai_api_key && !strcmp(E.ai_api_key, T[i].key) : !E.ai_api_key), what);
+			for (int k = 0; k < VARS; k++) unsetenv(VAR[k]);
+		}
+		/* a sign-in is not put aside by another provider's key */
+		creds_wipe();
+		hkApplyProviderAlias("chatgpt");
+		creds_other("chatgpt", "ck", "cr", later);
+		setenv("OPENAI_API_KEY", "OPENAI", 1);
+		clApplyEnv();
+		clCredsAtStart(NULL);
+		ck(E.ai_oauth_refresh && !strcmp(E.ai_oauth_refresh, "cr") && E.ai_api_key && !strcmp(E.ai_api_key, "ck"),
+			"env keys: a ChatGPT sign-in is used with OPENAI_API_KEY exported");
+		for (int i = 0; i < VARS; i++) { if (was[i]) setenv(VAR[i], was[i], 1); else unsetenv(VAR[i]); free(was[i]); }
+		free(E.ai_endpoint); E.ai_endpoint = pe; E.ai_provider_type = pt;
+	}
 
 	/* a key in an old session file is the only copy: it still moves */
 	creds_wipe();
@@ -5904,6 +6257,224 @@ static void ring_pieces_tests(void) {
 	hsRingReset();
 }
 
+/* 12-30, a long session emptied a Nous and a ChatGPT plan: what is sent, what is read back, and what a fold leaves */
+static void tokens_tests(void) {
+	char *ep0 = E.ai_endpoint, *m0 = E.ai_model, *k0 = E.ai_api_key, *o0 = E.ai_oauth_provider;
+	int p0 = E.ai_provider_type, t0 = E.ai_tools_enabled, c0 = E.ai_prompt_cache, s0 = E.ai_stream, w0 = E.ai_context_window, x0 = E.ai_max_tokens;
+	E.ai_prompt_cache = 1; E.ai_stream = 1; E.ai_tools_enabled = 0; E.ai_oauth_provider = NULL; E.ai_context_window = 0;
+	E.ai_provider_type = AI_PROVIDER_OPENAI;
+
+	/* a streamed reply's cached tokens were dropped on the way to the count */
+	hkSseAcc a; memset(&a, 0, sizeof a);
+	free(hkSseFeed(&a, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}"));
+	free(hkSseFeed(&a, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":900,\"cache_write_tokens\":60}}}"));
+	free(hkSseFeed(&a, "data: [DONE]"));
+	char *body = hkSseFinish(&a);
+	aiData u; clInitAI(&u);
+	E.ai_model = "anthropic/claude-haiku-5.5";
+	hkUpdateUsage(&u, body);
+	ck(u.total_cache_read == 900 && u.total_cache_write == 60, "tokens: a streamed reply keeps what was read from the cache");
+	ck(u.cache_live, "tokens: and the chat knows its provider keeps the prompt");
+	free(body); hkSseFree(&a);
+
+	/* ChatGPT's end of a reply holds an image tool's zeros before its own count */
+	aiData g; clInitAI(&g);
+	E.ai_model = "gpt-6-luna";
+	hkUpdateUsage(&g, "data: {\"type\":\"response.completed\",\"response\":{\"tool_usage\":{\"image_gen\":{\"input_tokens\":0,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":0}},"
+	                  "\"usage\":{\"input_tokens\":2812,\"input_tokens_details\":{\"cached_tokens\":2688},\"output_tokens\":7}}}");
+	ck(g.last_in_tokens == 2812 && g.total_out_tokens == 7 && g.total_cache_read == 2688, "tokens: ChatGPT's own count is read, not its image tool's zero");
+
+	/* every provider is told which chat this is, and where to keep it */
+	aiData d; memset(&d, 0, sizeof d); pthread_mutex_init(&d.lock, NULL);
+	d.system_prompt = strdup("the rules");
+	aiPushMessage(&d, "user", "look");
+	aiPushMessageRaw(&d, "assistant", "\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]", 2);
+	aiPushMessageRaw(&d, "tool", "\"tool_call_id\":\"c1\",\"content\":\"line one\"", 2);
+	hkReqParts rp;
+	char *sid0 = E.session_id; E.session_id = "0123456789ab";
+	E.ai_api_key = "sk-FAKE-test"; E.ai_model = "anthropic/claude-haiku-5.5"; E.ai_endpoint = "https://inference-api.nousresearch.com";
+	ck(aiBuildRequest(&d, AI_PROVIDER_OPENAI, &rp) == 0, "tokens: a nous request builds");
+	ckstr(rp.body, "\"session_id\":\"", "tokens: Nous keeps a chat on one machine by its session_id");
+	ckstr(rp.body, "[{\"type\":\"text\",\"text\":\"line one\",\"cache_control\":{\"type\":\"ephemeral\"}}]", "tokens: a tool's result is marked too, or a long task is read anew at every call");
+	ck(hkJsonSkip(rp.body, 0) && !*hkJsonSkip(rp.body, 0), "tokens: and the request stays valid JSON");
+	free(rp.url); free(rp.headers); free(rp.body);
+	E.ai_endpoint = "https://api.openai.com"; E.ai_model = "gpt-6.2-sol";
+	ck(aiBuildRequest(&d, AI_PROVIDER_OPENAI, &rp) == 0, "tokens: an openai request builds");
+	ckstr(rp.body, "\"prompt_cache_key\":\"", "tokens: OpenAI by its prompt_cache_key");
+	cknot(rp.body, "session_id", "tokens: and no field it does not know");
+	free(rp.url); free(rp.headers); free(rp.body);
+	E.ai_endpoint = "https://chatgpt.com/backend-api/codex"; E.ai_oauth_provider = "chatgpt";
+	ck(aiBuildRequest(&d, AI_PROVIDER_OPENAI, &rp) == 0, "tokens: a chatgpt request builds");
+	ckstr(rp.body, "\"input\":[{\"role\":\"developer\",\"content\":\"the rules\"}", "tokens: the prompt opens ChatGPT's input, where it is kept");
+	cknot(rp.body, "\"instructions\"", "tokens: and is not sent as instructions, which are read at full price each time");
+	ckstr(rp.headers, "session-id: ", "tokens: with the chat's id beside it");
+	free(rp.url); free(rp.headers); free(rp.body);
+	E.ai_oauth_provider = NULL; E.session_id = sid0;
+
+	/* a window of a million is not to be filled: every call pays for all of it */
+	E.ai_provider_type = AI_PROVIDER_ANTHROPIC; E.ai_endpoint = NULL; E.ai_model = "claude-opus-5-6";
+	ck(hkContextWindow() > HK_CTX_ROOM && hkContextRoom() == HK_CTX_ROOM, "tokens: a chat folds long before a big window is full");
+	E.ai_context_window = 400000; ck(hkContextRoom() == 400000, "tokens: context_window= in the rc has the last word");
+	E.ai_context_window = 0;
+
+	/* the reply's room: 2048 by default had been lifted to 4096, whatever the model could do */
+	E.ai_max_tokens = 0;
+	E.ai_provider_type = AI_PROVIDER_OPENAI; E.ai_endpoint = "https://openrouter.ai/api/v1";
+	ck(hkOutputCap(AI_PROVIDER_OPENAI, "anthropic/claude-opus-5.6") == 16000 && hkOutputCap(AI_PROVIDER_OPENAI, "openai/gpt-6.2-sol") == 16000,
+	   "tokens: a router holds the price of the whole reply, so it is asked for less");
+	E.ai_endpoint = "https://api.groq.com/openai";
+	ck(hkOutputCap(AI_PROVIDER_OPENAI, "qwen/qwen3.8-27b") == 4096, "tokens: Groq counts it into the minute");
+	E.ai_endpoint = NULL;
+	ck(hkOutputCap(AI_PROVIDER_OPENAI, "gemini-helium") == 16000 && hkOutputCap(AI_PROVIDER_OPENAI, "deepseek-flash") == 16000, "tokens: a model that thinks gets room to answer as well");
+
+	/* old outputs leave when the provider's copy has run out, not while it is good */
+	E.ai_provider_type = AI_PROVIDER_ANTHROPIC; E.ai_model = "claude-opus-5-6";
+	aiData o; clInitAI(&o);
+	static char big[9000], msg[9400];
+	memset(big, 'y', sizeof big - 1);
+	aiPushMessage(&o, "user", "start");
+	aiPushMessageRaw(&o, "assistant", "[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"shell\",\"input\":{\"command\":\"ls\"}}]", 1);
+	snprintf(msg, sizeof msg, "[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"%s\"}]", big);
+	aiPushMessageRaw(&o, "user", msg, 1);
+	for (int i = 0; i < 8; i++) aiPushMessage(&o, i % 2 ? "user" : "assistant", "and on");
+	o.cache_live = 1; o.call_at = hk_time_unix() - 60;
+	hkSlimWhenCold(&o);
+	ck(strlen(o.messages[2].content) > 9000 && !o.cache_slow, "tokens: a minute later nothing is trimmed, the provider still has it");
+	o.call_at = hk_time_unix() - 400;
+	hkSlimWhenCold(&o);
+	ck(strlen(o.messages[2].content) < 2000 && strstr(o.messages[2].content, "of this old output taken out"), "tokens: after six minutes the old output goes");
+	ck(hkJsonSkip(o.messages[2].content, 0) && !*hkJsonSkip(o.messages[2].content, 0), "tokens: and what stays is valid JSON");
+	ck(o.cache_slow, "tokens: a person that slow gets Claude's hour");
+	G_AI.cache_slow = 1; ckstr(hkCacheMark(), "\"ttl\":\"1h\"", "tokens: which the marks ask for"); G_AI.cache_slow = 0;
+
+	/* a fold with a summary, in the middle of a task */
+	aiData f; clInitAI(&f);
+	aiPushMessage(&f, "user", "build the parser");
+	for (int i = 0; i < 6; i++) {
+		aiPushMessage(&f, "user", i ? "go on with the next part of it" : "never touch main.c");
+		snprintf(msg, sizeof msg, "a long answer %d %.900s", i, big);
+		aiPushMessage(&f, "assistant", msg);
+	}
+	snprintf(msg, sizeof msg, "now fix the leak, THE WHOLE REQUEST %.600s ENDS HERE", big);
+	aiPushMessage(&f, "user", msg);
+	for (int i = 0; i < 8; i++) {
+		aiPushMessageRaw(&f, "assistant", "[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"shell\",\"input\":{\"command\":\"make\"}}]", 1);
+		aiPushMessageRaw(&f, "user", "[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"fine\"}]", 1);
+	}
+	ck(hkCompactHistory(&f, "GOAL: a parser. RULES: main.c stays.") > 0, "tokens: a chat folds with a summary");
+	ckstr(f.messages[1].content, "GOAL: a parser. RULES: main.c stays.", "tokens: the summary stands in the digest");
+	ckstr(f.messages[1].content, "you: never touch main.c", "tokens: beside it the user's own lines, word for word");
+	cknot(f.messages[1].content, "a long answer", "tokens: and not the replies it sums up");
+	ck(!f.messages[2].raw && strstr(f.messages[2].content, "THE WHOLE REQUEST") && strstr(f.messages[2].content, "ENDS HERE"), "tokens: the request being worked on stays whole");
+	ck(f.messages[3].raw && !strcmp(f.messages[3].role, "assistant"), "tokens: with the work on it right after");
+	aiData q; clInitAI(&q);
+	aiPushMessage(&q, "user", "build the parser");
+	for (int i = 0; i < 9; i++) { snprintf(msg, sizeof msg, "%.900s", big); aiPushMessage(&q, "assistant", msg); }
+	aiPushMessage(&q, "user", "next"); aiPushMessage(&q, "assistant", "ok");
+	ck(hkCompactHistory(&q, "GOAL: a parser.") > 0, "tokens: a chat with none of the user's lines in the middle folds");
+	cknot(q.messages[1].content, "own lines", "tokens: and says nothing of lines there are none of");
+
+	/* a new chat had the old one's task list in its prompt */
+	free(hk_todo); hk_todo = strdup("[ ] an old chat's task\n");
+	aiData n; clInitAI(&n);
+	hkSessionFresh(&n);
+	ck(!hk_todo, "tokens: a new chat starts without the last one's task list");
+	hkSet(&E.session_id, strdup("feedfacefeed"));
+	aiPushMessage(&n, "user", "an old line");
+	hkHandleSlash(&n, ":clear");
+	ck(n.message_count == 0 && E.session_id && strcmp(E.session_id, "feedfacefeed"), "tokens: :clear begins a new chat, or the old one was back at the next start");
+
+	/* ChatGPT's plan is said as what is left of it */
+	int was_n = hk_lim_n; hkLim was_l = hk_lim[0];
+	hk_lim_n = 1; memset(&hk_lim[0], 0, sizeof hk_lim[0]);
+	E.ai_oauth_provider = "chatgpt"; hkLimWho(); hk_lim_n = 1;       /* asked first who is signed in, or the numbers go with the last one */
+	snprintf(hk_lim[0].name, sizeof hk_lim[0].name, "5h"); hk_lim[0].pct = 94; hk_lim[0].reset = hk_time_unix() + 7230;
+	hk_lim_warned_reset = -1; hk_lim_warned_at = 0;
+	char *j = NULL; size_t jl = 0, jc = 0;
+	n.history_count = 0; hkLimitsWarn(&n);
+	ck(n.history_count == 1 && strstr(n.history[0], "5h 6% left, resets in"), "tokens: ChatGPT's window is said as what is left");
+	hkLimitsJson(&j, &jl, &jc);
+	ck(j && strstr(j, "\"pct\":94") && strstr(j, "\"left\":1"), "tokens: the wire keeps what is used and says which way to show it");
+	free(j); j = NULL; jl = jc = 0;
+	E.ai_oauth_provider = "anthropic"; hkLimWho(); hk_lim_n = 1;
+	snprintf(hk_lim[0].name, sizeof hk_lim[0].name, "5h"); hk_lim[0].pct = 94;
+	hkLimitsJson(&j, &jl, &jc);
+	ck(j && strstr(j, "\"pct\":94") && !strstr(j, "\"left\""), "tokens: Claude's still counts up");
+	free(j);
+	hk_lim_n = was_n; hk_lim[0] = was_l;
+
+	E.ai_endpoint = ep0; E.ai_model = m0; E.ai_api_key = k0; E.ai_oauth_provider = o0; E.ai_provider_type = p0; E.ai_tools_enabled = t0;
+	E.ai_prompt_cache = c0; E.ai_stream = s0; E.ai_context_window = w0; E.ai_max_tokens = x0;
+}
+
+/* 12-30: "one as chatgpt and one as openai is too confusing". A name is a sign-in, with -api it is a key, and both can be saved */
+static void names_tests(void) {
+	char tmpl[] = "/tmp/hakonamesXXXXXX", *dir = mkdtemp(tmpl), *home = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
+	char *ep0 = E.ai_endpoint, *m0 = E.ai_model; int p0 = E.ai_provider_type;
+	if (!dir) return;
+	setenv("HOME", dir, 1);
+	E.ai_endpoint = NULL; E.ai_model = NULL;
+	long later = hk_time_unix() + 3600;
+	if (!G_AI.history) clInitAI(&G_AI);
+
+	creds_wipe(); clCredsLoad();
+	ck(!strcmp(hkProviderTyped("openai"), "chatgpt") && !strcmp(hkProviderTyped("openai-api"), "openai"), "names: openai is the ChatGPT sign-in, openai-api the key");
+	ck(!strcmp(hkProviderTyped("chatgpt"), "chatgpt") && !strcmp(hkProviderTyped("claude-api"), "anthropic-api"), "names: the old words still work");
+	creds_row("openai", "sk-FAKE-one", NULL, 0);
+	ck(!strcmp(hkProviderTyped("openai"), "openai"), "names: with a key alone, openai means the key");
+	ck(hkKeySaved("openai-api") && !hkSignedIn("openai"), "names: and only its own row says so");
+	creds_row("chatgpt", "FAKE-jwt", "FAKE-refresh", later);
+	ck(hkSignedIn("openai") && !strcmp(hkProviderTyped("openai"), "chatgpt"), "names: once signed in, openai is the sign-in");
+
+	/* a key beside a sign-in, in either order */
+	static const char *const both[] = { "anthropic", "nous" };
+	for (int i = 0; i < 2; i++) for (int key_first = 0; key_first < 2; key_first++) {
+		const char *p = both[i]; char api[32];
+		snprintf(api, sizeof api, "%s-api", p);
+		char file[PATH_MAX]; clCredsPath(file, sizeof file); unlink(file);     /* or the round before is read back */
+		creds_wipe(); clCredsLoad();
+		for (int step = 0; step < 2; step++) {
+			hkApplyProviderAlias(p);
+			free(E.ai_api_key); free(E.ai_oauth_refresh); free(E.ai_oauth_provider);
+			int key = step != key_first;
+			E.ai_api_key = strdup(key ? "FAKE-key" : "FAKE-access");
+			E.ai_oauth_refresh = key ? NULL : strdup("FAKE-refresh");
+			E.ai_oauth_provider = key ? NULL : strdup(p);
+			E.ai_oauth_expires_at = key ? 0 : later;
+			clCredsCaptureCurrent();
+		}
+		clCred *in = clCredPick(p), *k = clCredPick(api);
+		ck(in && k && in != k && in->oauth_refresh && k->api_key && !strcmp(k->api_key, "FAKE-key"), "names: a sign-in and a key are saved side by side");
+		ck(hkSignedIn(p) && hkKeySaved(api), "names: and both rows say so");
+		clCredsRestoreFor(api);
+		ck(E.ai_api_key && !strcmp(E.ai_api_key, "FAKE-key") && !E.ai_oauth_refresh && !strcmp(hkProviderShown(), api), "names: -api takes up the key");
+		clCredsRestoreFor(p);
+		ck(E.ai_oauth_refresh && E.ai_oauth_provider && !strcmp(hkProviderShown(), p), "names: the plain name the sign-in");
+		G_AI.history_count = 0;
+		char cmd[48]; snprintf(cmd, sizeof cmd, ":logout %s", api);
+		hkHandleSlash(&G_AI, cmd);
+		ck(E.ai_oauth_refresh && !hkKeySaved(api) && hkSignedIn(p), "names: logging out of the key leaves the sign-in");
+	}
+	creds_wipe(); clCredsLoad();
+	creds_row("anthropic", "FAKE-key", NULL, 0);
+	clCredsRestoreFor("anthropic");
+	hkApplyProviderAlias("anthropic");
+	ck(E.ai_api_key && !strcmp(hkProviderShown(), "anthropic-api"), "names: a key an older hako saved is found where it was, and called a key");
+
+	/* the lists are one list */
+	for (int i = 0; i < HK_NSIGNIN + HK_NKEYS; i++) {
+		const char *id = i < HK_NSIGNIN ? HK_SIGNIN[i].id : HK_KEYS[i - HK_NSIGNIN].id;
+		if (!strcmp(id, "api")) continue;
+		const char *guess = hkProviderTyped(id);
+		ck(hkParseProvider(guess) != AI_PROVIDER_NONE, "names: every row of the lists is a provider :provider takes");
+	}
+	creds_wipe();
+	clCredsLoad();
+	free(E.ai_endpoint); free(E.ai_model);
+	E.ai_endpoint = ep0; E.ai_model = m0; E.ai_provider_type = p0;
+	if (home) { setenv("HOME", home, 1); free(home); }
+}
+
 int main(int argc, char **argv) {
 	if (argc > 2 && !strcmp(argv[2], "--serve")) return fake_hakm(argv[1]);
 	static char self_buf[PATH_MAX];                 /* before the tests move to their own folders */
@@ -6054,6 +6625,8 @@ int main(int argc, char **argv) {
 	resume_tests();
 	secrets_at_rest_tests();
 	creds_tests();
+	names_tests();
+	tokens_tests();
 	skill_tests();
 	context_file_tests();
 	skill_roots_tests();
@@ -6089,6 +6662,7 @@ int main(int argc, char **argv) {
 	bar_meter_tests();
 	turn_usage_tests();
 	bar_climb_tests();
+	capture_bar_tests();
 	edit_text_tests();
 	edit_whole_tests();
 	inside_tests();
@@ -6108,6 +6682,9 @@ int main(int argc, char **argv) {
 	ask_user_tests();
 	bench_tests();
 	trust_prompt_tests();
+	link_tests();
+	held_tests();
+	device_name_tests();
 	image_tests();
 	shell_tests();
 	fit_tests();

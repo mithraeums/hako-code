@@ -13,7 +13,7 @@ const check = (ok, what) => { console.log((ok ? '  ok   ' : '  FAIL ') + what); 
 
 /* one turn of a page: a hako started anew, its lines in, what it said out */
 function run(...lines) {
-	let mem, out = '', at = 0;
+	let mem, out = '', at = 0, stopped = 0;
 	const script = enc.encode(lines.map((l) => JSON.stringify(typeof l === 'string' ? { type: l[0] === ':' ? 'slash' : 'prompt', cmd: l, text: l } : l) + '\n').join(''));
 	const u8 = () => new Uint8Array(mem.buffer), dv = () => new DataView(mem.buffer);
 	const str = (p) => { const b = u8(); let e = p; while (b[e]) e++; return dec.decode(b.subarray(p, e)); };
@@ -37,7 +37,14 @@ function run(...lines) {
 		proc_exit: (n) => { if (n) out += '\n' + JSON.stringify({ type: 'system', text: 'exit ' + n }); throw app; },
 	};
 	const env = {
-		hkjs_http_fetch: (m, url, h, body) => { asked.push({ url: str(url), body: str(body) }); return give(reply(str(url), str(body))); },
+		/* a reply is its text; { text, stopped } is one the user stopped, as far as it had come */
+		hkjs_http_fetch: (m, url, h, body, stream, limit) => {
+			asked.push({ url: str(url), body: str(body), limit });
+			const r = reply(str(url), str(body));
+			stopped = r.stopped ? 1 : 0;
+			return give(r.text ?? r);
+		},
+		hkjs_http_stopped: () => stopped,
 		hkjs_http_headers: () => give(''),
 		hkjs_fs_read: (p, to, len) => {
 			const f = files.get(path(p));
@@ -106,10 +113,16 @@ check(!had.some((f) => files.has(f)) && said.includes('no sessions yet'), ':sess
 run('the oldest line', 'one in the middle ' + 'x'.repeat(20000), 'the newest line');
 const log = chats()[0], lines = dec.decode(files.get(log)).split('\n'), mid = lines.findIndex((l) => l.includes('one in the middle'));
 files.set(log, enc.encode([...lines.slice(0, mid), ...Array(450).fill(lines[mid]), ...lines.slice(mid)].join('\n')));
+const usual = reply;
+asked.length = 0; reply = (url, body) => (body ? { text: '', stopped: true } : '{}');
+run('never mind');
+check(asked.length === 1, 'stopped while a long chat is summed up, the message itself is not sent as well (' + asked.length + ' asked)');
+reply = usual;
 asked.length = 0;
 run('and now');
 const went = asked.map((a) => a.body).find((b) => b.includes('and now')) || '';
 check(files.get(log).length > 8 << 20 && went.includes('the newest line'), 'a very long chat goes on from its end (' + (went.length >> 10) + ' KB sent)');
+check(asked.length === 2 && asked[0].body.includes('Stop the work here'), 'and is summed up by the model before the next message is answered (' + asked.length + ' asked)');
 
 /* a repository of skills, as GitHub lists one */
 const api = 'https://api.github.com/repos/some/repo/contents/', raw = 'https://raw.example/';
@@ -129,6 +142,60 @@ check(said.includes('no such repo or path'), 'a folder that is not there is told
 reply = () => JSON.stringify({ message: 'API rate limit exceeded for 192.0.2.1. (more words)', documentation_url: 'https://docs.example' }, null, 2);
 said = run(':skill install some/repo');
 check(said.includes('sixty requests an hour') && !said.includes('SKILL.md'), 'and GitHub turning hako down is not a repository without skills (' + said.split('\n')[0] + ')');
+
+/* a reply the user stops (12-28): the page hands over what had come and says it was stopped */
+const sse = (...ev) => ev.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('');
+const words = (t) => [{ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: t } }];
+const start = { type: 'message_start', message: { usage: { input_tokens: 9, output_tokens: 1 } } };
+const turn = (text, next, stopped = true) => { let n = 0; asked.length = 0; reply = (url, body) => (!body ? '{}' : n++ ? next : { text, stopped }); };
+const noted = sse(start, ...words('noted'), { type: 'content_block_stop', index: 0 }, { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } }, { type: 'message_stop' });
+
+turn(sse(start, ...words('Half of the poem')), noted);
+said = run(':clear', 'a poem please');          /* the long chat above would be summed up first */
+check(asked.length === 1, 'a stopped reply is not asked for again (' + asked.length + ' asked)');
+check(said.includes('Half of the poem') && !/Error|ended early|network/.test(said), 'what had come of it stays, and nothing blames the network (' + said.replace(/\n/g, ' | ') + ')');
+reply = () => noted;
+said = run('go on');
+check(said.includes('noted') && asked[asked.length - 1].body.includes('Half of the poem'), 'the next message is answered, and the model sees its own half');
+
+turn('', noted);
+said = run('another one');
+check(asked.length === 1 && /interrupted/.test(said) && !/Error|network|key/.test(said), 'stopped before its first word it says so, no more (' + said.replace(/\n/g, ' | ') + ')');
+
+/* a tool call it had written to the end: run when nobody stops it, not run when somebody does */
+const half = () => { const f = files.get('/workspace/half.txt'); files.delete('/workspace/half.txt'); return f ? dec.decode(f) : ''; };
+const go = [':trust', ':auto on', 'write the file'];
+const call = sse(start, ...words('I write it now.'), { type: 'content_block_stop', index: 0 },
+	{ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_1', name: 'write_file', input: {} } },
+	{ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"path":"half.txt","content":"half"}' } },
+	{ type: 'content_block_stop', index: 1 }, { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 9 } }, { type: 'message_stop' });
+turn(call, noted, false);
+run(...go);
+const wrote = half();
+turn(call, noted);
+said = run(...go);
+check(wrote === 'half' && !half() && asked.length === 1, 'a tool call it had written is run when nobody stops it (' + (wrote || 'no file') + '), and not after a stop (' + asked.length + ' asked)');
+
+/* the engine a host holds, as the app does: one R frame, short where it stopped */
+const rc = files.get('/hako/.hakorc');
+files.set('/hako/.hakorc', enc.encode('ai_provider=mithraeum\nai_model=hako-sho\n'));
+const local = 'The engine got this far.\n<tool_call>\n{"name": "write_file", "arguments": {"path": "half.txt", "content": "half"}}\n</tool_call>';
+turn('R ' + local.length + '\n' + local, 'R 5\nnoted', false);
+run(':provider mithraeum', ...go);
+const wrote2 = half();
+turn('R 900\n' + local, 'R 5\nnoted');
+said = run(...go);
+const engine = asked.filter((a) => a.url.startsWith('hakm://serve/'));
+check(engine.length === 1 && said.includes('The engine got this far') && !/Error/.test(said), 'a stopped model on the device keeps its words too (' + engine.length + ' asked)');
+check(wrote2 === 'half' && !half(), 'and its tool call is not run either (' + (wrote2 || 'no file') + ' when nobody stops it)');
+files.set('/hako/.hakorc', rc);
+
+/* how long a call may take is the page's to keep: a reply as long as it wants, a look at a list not */
+asked.length = 0;
+reply = (url) => (url.startsWith('https://api.github.com') ? JSON.stringify({ message: 'Not Found', status: '404' }) : noted);
+run(':skill install some/repo');
+const look = asked.find((a) => a.url.startsWith('https://api.github.com'));
+check(look && look.limit > 0 && look.limit <= 30, 'a call with a limit hands it to the page (' + (look && look.limit) + ' s)');
 
 console.log(fails ? 'wasm-check: FAIL' : 'wasm-check: hako runs in a page');
 process.exit(fails ? 1 : 0);

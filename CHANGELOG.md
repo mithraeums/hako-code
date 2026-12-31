@@ -3,6 +3,52 @@
 All notable changes to hako-code. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project follows semver (`v0.1.x` is pre-1.0; expect breaking changes between minor versions).
 
+## [v0.4.11] - 2026-12-31
+
+### security
+- a folder could send its key to the provider of another folder. A folder remembers its provider, and an address only when that provider needs one, so a folder on Claude or on OpenAI kept the address of the provider used last anywhere else. After ChatGPT, Nous Portal, OpenRouter or another router in one folder, a hako in a folder on Claude sent Claude's key and your message there, and showed that server's error ("API keys are not supported by this endpoint"). The old address goes with the old provider now, and one you set yourself stays. A Claude folder that saved the wrong address is put right when it opens. An OpenAI folder that did looks like one on that router, so say `:provider openai` there once. If you use more than one provider, a new key for Claude or OpenAI is the safe choice
+- a key you export goes to its own provider only. With several set, such as `OPENAI_API_KEY` and `GROQ_API_KEY`, the last one on a fixed list went to whichever provider was active, so OpenAI got Groq's. Whoever had two of them exported and used one of those providers may want new keys
+
+### added
+- a long session costs a fraction of what it did. The same 25 turns of 5 calls each, by list price: Nous Portal $15.63 before and $3.08 now, Claude with a key $12.86 and $2.92, ChatGPT's tokens $6.74 and $1.46, OpenAI with a key $7.08 and $1.54. Half as many tokens go up, and 96% of them are read back from the provider's cache
+- a chat is summed up by the model that works on it, at about 90,000 tokens or with `:compact`. It was cut down to a list of first lines, and only when the model's whole window was 70% full, 700,000 tokens with the newest. Your own lines, the request being worked on and the latest steps stay word for word. `context_window=` in the rc sets another size
+- a sign-in and an API key of the same company can be saved side by side: `:login nous` and `:login nous-api`, `:login anthropic` and `:login anthropic-api`. `:provider` goes from one to the other and `:logout nous-api` takes out the key alone
+- a picture a tool returns reaches the model, and so does one it opens with `read_file`. It was dropped with "not text". Each has a number, `[image #1]`, and a page can ask for it by that (`/api/media?image=1`). A model that takes no pictures is asked again with the words alone
+- web addresses and files in a reply or in a tool's line are links in a terminal that knows them, such as Rex, iTerm2, kitty, WezTerm and Ghostty: hold command and click. Words that name another address show the real one. `HAKO_LINKS=0` turns them off, `HAKO_LINKS=1` on in a terminal hako does not know
+- in the page's own chats and in the app a reply can be stopped, and a call that has a limit ends at it. What had come stays in the chat, and a tool call in it is not run
+- the computer has its name in your account's list of devices, where it stood as "unnamed". It is sealed with your account's key: the relay cannot read it
+- a page can save any file of the project (`/api/media`, `&save=1`), a PDF or a table too, and `state` says whether the folder is trusted
+- a folder's `.hako/HAKO.md` and its `AGENTS.md`, `CLAUDE.md` or `.claude/CLAUDE.md` are read together, hako's own first. A `.hako/HAKO.md` used to put the others aside, and `.claude/CLAUDE.md` was not looked for. Of the three that agents share the first one there is read, and a copy of the same text goes up once
+
+### fixed
+- a first start with one exported key opens on that key's provider. With `GROQ_API_KEY` alone it opened on OpenAI and sent the key there
+- an exported `OPENAI_API_KEY` no longer puts a ChatGPT, Nous Portal or Copilot sign-in aside
+- `NOUS_API_KEY` is read, as the others are
+- `:trust` wrote a placeholder `.hako/HAKO.md` into the folder, and from then on the project's own `AGENTS.md` or `CLAUDE.md` went unread. None is written now, and one that is there already is passed over
+- Claude through Nous Portal or OpenRouter had only the user's words kept in the cache, not what the tools gave back, so every step of a long task was paid for in full
+- ChatGPT's instructions were read at full price with every call. They open the conversation now, where they are kept
+- old file texts were taken out of the chat at every turn, and each time the provider read all that followed anew. They go when its copy has run out anyway
+- what was read from the cache is counted in a streamed reply, and ChatGPT's tokens are counted at all: `:usage` showed none
+- a new chat no longer has the task list of the one before in its prompt
+- `:clear` begins a new chat and `:sessions` keeps the old one. The chat was emptied on the screen only, and the next start had all of it back, to be paid for again. A phone or another browser cannot do it to a chat a terminal shares, as with `:session new`
+- a turn that began by itself, from a line you had queued when you stopped the one before, took no key until it was over: what you typed did not show, and `ctrl+t`, `ctrl+o` and `shift+tab` did nothing. The text stood in the field once the turn had ended. The end of the stopped turn was taken for its own
+- `ctrl+o` while a reply prints no longer leaves a line of it on the screen twice, or the half written one in the transcript
+- what a local model says before it calls a tool stays in the chat. It was gone from the screen once the chat was drawn again, as after `:theme`, and hake, the page's own chats and the app never showed it
+- `hako -p "..." > file` writes the reply as plain text, once. With a cloud model the file had the cursor's moves in it, and the reply twice
+- `hako --serve`, and a computer you reach from the phone, could read memory already freed when the page asked for the state while a command changed the model, the chat's name or a setting. Rare, and at worst a crash
+- a piece of over 511 bytes from the engine is read whole. The rest was taken for the next message, and the reply ended in "hakm engine unavailable"
+- the key a linked folder keeps is written whole or not at all: a cut in the middle left a broken one
+- a long folder name is cut at a whole letter in your account's list
+- the unit tests take their files out of `/tmp` again: 300 KB stayed there from every run
+
+### changed
+- `:login`, `:provider` and `:providers` name a company one way: `openai` is the ChatGPT sign-in and `openai-api` the key, as with `anthropic` and `nous`. `chatgpt` and `codex` still work, `openai` still means the key where only a key is saved, and an rc or a state file is read as before
+- a ChatGPT plan's windows say what is left, as OpenAI shows them: `5h 6% left`. The others say what is used
+- the lists of models and their prices are those of this December, and a token read from the cache counts at its own price with every provider
+- a model gets the room its reply needs: 32,000 tokens for Claude and GPT, 16,000 through a router and for the others that think, where it was 4,096 with the thinking counted in
+- `hako.c` is about 1,400 lines shorter and does what it did: one builder for every request, one reader for every list in JSON, one place that writes your keys
+- `hako --serve` carries the page of hako-studio v0.2.8
+
 ## [v0.4.10] - 2026-12-27
 
 ### security
